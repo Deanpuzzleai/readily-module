@@ -522,7 +522,7 @@ def _rerank(pool, checks, ranker, *, generated=None):
     return [pool[i] for i in dict.fromkeys(i for row in mixed for i in row if i is not None)]
 
 
-def _prepare(db, item, ai, vectors, ranker, ranges):
+def _prepare(db, item, ai, vectors, ranker, ranges, query_pool=None):
     """Record provenance and timing without saving raw queries, prompts or model replies."""
     models = {
         task: ai.model_for(task) if hasattr(type(ai), "model_for") else MODEL
@@ -550,15 +550,17 @@ def _prepare(db, item, ai, vectors, ranker, ranges):
         ),
     )
     try:
-        plan = _retrieve(db, item, ai, vectors, ranker, ranges, trace, sdk)
+        plan = _retrieve(db, item, ai, vectors, ranker, ranges, trace, sdk, query_pool)
     except (ValueError, RuntimeError):
         plan = None
     return trace, plan
 
 
-def investigate(db, item, ai, vectors, ranker, ranges, *, prepared=None, shared=None):
+def investigate(
+    db, item, ai, vectors, ranker, ranges, *, prepared=None, shared=None, query_pool=None
+):
     started = monotonic()
-    trace, plan = prepared or _prepare(db, item, ai, vectors, ranker, ranges)
+    trace, plan = prepared or _prepare(db, item, ai, vectors, ranker, ranges, query_pool)
     try:
         if plan is None:
             raise ValueError("Retrieval unavailable")
@@ -609,7 +611,7 @@ def _reading_window(pool, maximum, characters):
     return chosen, size
 
 
-def _retrieve(db, item, ai, vectors, ranker, ranges, trace, sdk):
+def _retrieve(db, item, ai, vectors, ranker, ranges, trace, sdk, query_pool=None):
     query = item["question"]
     checks = item["checks"]
     phrases = [query]
@@ -624,37 +626,44 @@ def _retrieve(db, item, ai, vectors, ranker, ranges, trace, sdk):
     )
     trace["contextChars"] = sum(map(len, clues["regulatoryContext"]))
 
-    def retrieve(text, kind, check=None):
-        terms = match_terms(text)
-        lex = lexical(db, terms)
-        try:
-            dense = vectors.find(text)
-        except (ValueError, RuntimeError):
-            dense = []
-            trace["fallback"].append("semantic_search")
-            notes.append("Some semantic search results were unavailable.")
-        semantic.append(dense)
-        rankings.append(_fused(lex, dense))
-        limits.append(lexical(db, terms, limits=True)[:5])
-        trace["channels"].append(
-            dict(
-                kind=kind,
-                check=check,
-                fingerprint=sha256(text.encode()).hexdigest()[:20],
-                lexical=lex,
-                dense=dense,
-                limits=limits[-1],
-                fused=rankings[-1],
-            )
+    def retrieve(batch):
+        # Start only independent dense searches. SQLite stays on its owning thread.
+        jobs = (
+            [query_pool.submit(vectors.find, text) for text, _, _ in batch]
+            if query_pool
+            else [None] * len(batch)
         )
-        return rankings[-1], dense
+        for (text, kind, check), job in zip(batch, jobs, strict=True):
+            terms = match_terms(text)
+            lex = lexical(db, terms)
+            limits.append(lexical(db, terms, limits=True)[:5])
+            try:
+                dense = job.result() if job else vectors.find(text)
+            except (ValueError, RuntimeError):
+                dense = []
+                trace["fallback"].append("semantic_search")
+                notes.append("Some semantic search results were unavailable.")
+            semantic.append(dense)
+            rankings.append(_fused(lex, dense))
+            trace["channels"].append(
+                dict(
+                    kind=kind,
+                    check=check,
+                    fingerprint=sha256(text.encode()).hexdigest()[:20],
+                    lexical=lex,
+                    dense=dense,
+                    limits=limits[-1],
+                    fused=rankings[-1],
+                )
+            )
 
-    retrieve(query, "original")
+    original = [(query, "original", None)]
     for i, check in enumerate(checks[:MAX_CHECKS], 1):
         phrase = check["text"].strip()
         if phrase and phrase not in phrases:
             phrases.append(phrase)
-            retrieve(phrase, "check", i)
+            original.append((phrase, "check", i))
+    retrieve(original)
     if len(checks) > MAX_CHECKS:
         trace["fallback"].append("check_limit")
         notes.append("Some conditions were searched only as part of the full requirement.")
@@ -677,6 +686,7 @@ def _retrieve(db, item, ai, vectors, ranker, ranges, trace, sdk):
         searches = [(key, plan.get(key)) for key in ("alternative", "competing")]
         if sdk and isinstance(plan.get("facets"), list):
             searches.extend(("facet", q) for q in plan["facets"][:3])
+        expanded = []
         for key, q in searches:
             if not isinstance(q, str) or not 4 <= len(q.strip()) <= 240 or has_credentials(q):
                 trace["rejected"].append(key)
@@ -684,8 +694,9 @@ def _retrieve(db, item, ai, vectors, ranker, ranges, trace, sdk):
                 continue
             if q.strip() not in phrases:
                 phrases.append(q.strip())
-                retrieve(q.strip(), key)
-                follow = True
+                expanded.append((q.strip(), key, None))
+        retrieve(expanded)
+        follow = bool(expanded)
     except (RuntimeError, ValueError):
         trace["fallback"].append("expand")
         notes.append("The follow-up search was unavailable.")
@@ -921,10 +932,10 @@ def investigate_all(folder, tasks, ai, vectors, ranker, ranges, *, control=None)
             args = ai, vectors, ranker, ranges
             if len(group) == 1:
                 n, (kind, item) = group[0]
-                return {n: (kind, investigate(db, item, *args))}
+                return {n: (kind, investigate(db, item, *args, query_pool=queries))}
             started = monotonic()
             items = [item for _, (_, item) in group]
-            plans = [_prepare(db, item, *args) for item in items]
+            plans = [_prepare(db, item, *args, query_pool=queries) for item in items]
             parts = _joint_selection(db, ai, items, plans) or [None, None]
             results = {}
             for (n, (kind, item)), plan, part in zip(group, plans, parts):
@@ -939,7 +950,12 @@ def investigate_all(folder, tasks, ai, vectors, ranker, ranges, *, control=None)
     batch = getattr(ai, "sdk_review", False) is True and os.getenv("READILY_MICROBATCH") == "1"
     groups = _groups(tasks, batch)
     ready, pending, index = {}, set(), 0
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    # One pool per project, not one pool per item. Never wait on the reader pool
+    # from a reader, even if every worker requests embeddings simultaneously.
+    with (
+        ThreadPoolExecutor(max_workers=min(16, 2 * workers)) as queries,
+        ThreadPoolExecutor(max_workers=workers) as pool,
+    ):
         while True:
             if control:
                 control()

@@ -24,7 +24,7 @@ async def _send(send, request, meter=None, **kwargs):
     """Retry one failed HTTP operation, never replay the agent or its earlier turns."""
     for attempt in range(MAX_RETRIES + 1):
         if meter:
-            await meter.before(request)
+            await meter.before(request, send=send)
         try:
             response = await send(request, **kwargs)
         except CONNECTION_FAILURES:
@@ -47,17 +47,21 @@ async def _send(send, request, meter=None, **kwargs):
 
 
 class SDKClient(httpx.AsyncClient):
+    """Use the investigation's own pool for both preflights and generations."""
+
     def __init__(self, *, meter, **kwargs):
         super().__init__(**kwargs)
         self.meter = meter
 
     async def send(self, request, **kwargs):
+        request.headers.pop("cookie", None)
+        kwargs["follow_redirects"] = False
         return await _send(super().send, request, self.meter, **kwargs)
 
 
-async def _count(request, body):
-    # The runner has already vetted the plaintext and tool results. Forward only
-    # context fields, never tracing headers, cookies or a model-generated URL.
+async def _count(send, request, body):
+    # Use the base HTTPX sender so the preflight cannot recursively invoke the
+    # meter. A fresh request omits the SDK's cookies, defaults and tracing headers.
     fields = (
         "model",
         "instructions",
@@ -68,17 +72,17 @@ async def _count(request, body):
         "reasoning",
         "text",
     )
-    async with httpx.AsyncClient(timeout=20, follow_redirects=False, trust_env=False) as client:
-        count_request = client.build_request(
-            "POST",
-            URL + "/input_tokens",
-            headers={"Authorization": request.headers["Authorization"]},
-            json={k: body[k] for k in fields if k in body},
-        )
-        response = await _send(client.send, count_request)
-        if response.status_code != 200:
-            raise ValueError
-        return response.json()["input_tokens"]
+    count_request = httpx.Request(
+        "POST",
+        URL + "/input_tokens",
+        headers={"Authorization": request.headers["Authorization"]},
+        json={k: body[k] for k in fields if k in body},
+        extensions={"timeout": httpx.Timeout(20).as_dict()},
+    )
+    response = await _send(send, count_request, auth=None, follow_redirects=False)
+    if response.status_code != 200:
+        raise ValueError
+    return response.json()["input_tokens"]
 
 
 class SDKMeter:
@@ -88,7 +92,7 @@ class SDKMeter:
         self.budget = budget
         self._pending = None
 
-    async def before(self, request):
+    async def before(self, request, *, send=None):
         if self._pending is not None:
             raise RuntimeError("Previous AI call is still pending")
         try:
@@ -118,7 +122,9 @@ class SDKMeter:
                 and bound * _WRITE_RATE + _OUTPUT_COST > self.budget.limit - self.budget.spent
             ):
                 self.budget.preflight(_WRITE_RATE + _OUTPUT_COST)
-                bound = await _count(request, body)
+                if send is None:
+                    raise ValueError
+                bound = await _count(send, request, body)
                 if type(bound) is not int or not 0 < bound <= INPUT_LIMIT:
                     raise ValueError
         except (httpx.HTTPError, ValueError, KeyError, TypeError, RecursionError):

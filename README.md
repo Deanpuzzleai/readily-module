@@ -48,6 +48,8 @@ flowchart TD
 
 Cloud projects use Vertex AI embeddings and Gemini when AI assistance is enabled. The optional OpenAI workflow uses GPT-6.2 Sol for search expansion and GPT-6.3 Astra for obligation extraction and evidence review. Eight workers investigate independent items and publish them in source order.
 
+The worker embeds independent search phrases in parallel, then combines rankings in query order. Within a workspace, an identical guide can reuse verified extraction offsets when the model, prompt, parser and application version match. Readily rebuilds duties from the new upload, retries missing sections and searches only that project's policies. Reviewer decisions stay in their original project.
+
 Astra starts with up to six full passages and short previews of the remaining shortlist. It can open up to six previews together, search for missing material or read adjacent text. Up to three independent calls can run together. The agent keeps prior observations and stable tool definitions for prompt caching. The worker enforces the call limit and reconstructs citations from the original page. A preview alone cannot support a citation. If AI evidence selection fails, Readily flags the item for manual review. Reviewers can also choose text search when creating a project.
 
 ## Progressive reading evaluation
@@ -128,6 +130,20 @@ Astra starts with up to six full passages and short previews of the remaining sh
 | Evidence | A fresh panel rescored the same mixed-model output alongside Sol. Sol produced shorter lists but omitted an age exception. The paired difference was +0.40 for Sol with a 95% bootstrap interval of −0.27 to +1.07. |
 | Source extraction | Five identical input windows processed serially, covering 12 form questions and 96 ECM blocks. Both produced the same 20 form checks. Astra proposed 47 guide duties in the sampled blocks and Sol proposed 46. Counts alone cannot establish completeness. |
 | Extraction timing and cost | Astra took 46.16 seconds and cost $0.18. Sol took 88.77 seconds and cost $0.08. Two blind reviewers preferred Astra in one guide window, disagreed on another and tied the remaining three windows. |
+
+## Guide investigation pilot
+
+| Method | Wall time | Estimated cost | Verified citations | Quoted words | Blind preferences |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **13 independent investigations** | 78.34 s | $1.13 | 79/79 | 6,343 | 2 wins, 2 ties |
+| 6 compound investigations | 56.81 s | $0.64 | 40/40 | 3,242 | 2 wins, 2 ties |
+
+| Design | Details |
+| --- | --- |
+| Sample | From a saved extraction of 442 ECM items, Astra saw 48 duties in eight sections and proposed 11 groups. The first proposal from each of six sections supplied 13 checks. Both runs used the same index, four local workers, Sol expansion and live Astra review. The compound arm includes all grouping calls. Both exclude ingestion and extraction. |
+| Review | Two independent AI reviewers evaluated randomized A/B evidence sets for coverage, attribution, qualifications and relevance. They agreed on all six preferences. A compound review omitted a practitioner credentialing qualification. All 13 checks had linked passages in each run. Citation verification measures exact source matches only. |
+| Retrieval | On the same 19 phrases in six batches, serial and parallel embedding searches took 4.53 s and 1.64 s in total. All 19 ordered top-25 lists matched. This measures the search step alone. |
+| Scope | One run per method on selected related duties. Live investigations remain independent. |
 
 ## Run locally
 

@@ -90,47 +90,84 @@ def test_no_count_or_generation_when_disallowed():
 
 
 @pytest.mark.parametrize("tokens", [None, True, 0, 40_001, 40_000])
-def test_large_turns_count_only_the_context_and_never_redirect(monkeypatch, tokens):
+def test_large_turns_count_only_the_context_and_never_redirect(tokens):
     m = meter.SDKMeter(Allowance(1))
     req = request(input="X" * 37000, metadata={"id": "omit"}, instructions="test")
     req.headers.update({"Authorization": "Bearer test", "Cookie": "omit"})
     calls = []
-    cls = httpx.AsyncClient
 
-    def count(request):
+    def handler(request):
+        if str(request.url) == meter.URL:
+            assert tokens == meter.INPUT_LIMIT and m.budget.reserved == 504_000
+            return httpx.Response(200, json=result())
         calls.append(request)
         assert str(request.url) == meter.URL + "/input_tokens"
         assert request.headers["authorization"] == "Bearer test"
+        assert request.extensions["timeout"] == httpx.Timeout(20).as_dict()
         assert "cookie" not in request.headers
         assert set(json.loads(request.content)) == {"input", "instructions", "model"}
         if tokens is None:
             return httpx.Response(307, headers={"Location": "https://other.invalid"})
         return httpx.Response(200, json={"input_tokens": tokens})
 
-    monkeypatch.setattr(
-        meter.httpx,
-        "AsyncClient",
-        lambda **kw: cls(**kw, transport=httpx.MockTransport(count)),
-    )
+    async def run():
+        async with meter.SDKClient(
+            meter=m, transport=httpx.MockTransport(handler), follow_redirects=True
+        ) as client:
+            await client.send(req)
+
     if tokens == meter.INPUT_LIMIT:
-        asyncio.run(m.before(req))
-        assert m.budget.reserved == 504_000
-        asyncio.run(m.after(httpx.Response(200, json=result())))
+        asyncio.run(run())
+        assert m.budget.counts == {"investigate": 1}
     else:
         with pytest.raises(RuntimeError):
-            asyncio.run(m.before(req))
+            asyncio.run(run())
         assert m.budget.spent == m.budget.reserved == 0
     assert len(calls) == 1
 
 
-def test_count_near_limit_allows_affordable_work(monkeypatch):
+def test_preflight_and_generation_share_transport_without_sharing_cookies_or_defaults():
+    m = meter.SDKMeter(Allowance(2))
+    paths = []
+
+    def handler(req):
+        paths.append(req.url.path)
+        assert "cookie" not in req.headers
+        assert req.headers["authorization"] == "Bearer test"
+        if req.url.path.endswith("/input_tokens"):
+            assert "x-trace" not in req.headers and not m.budget.reserved
+            payload = {"input_tokens": 13500}
+        else:
+            assert req.headers["x-trace"] == "example" and m.budget.reserved
+            payload = result()
+        return httpx.Response(200, json=payload, headers={"set-cookie": "session=omit; Path=/"})
+
+    async def run():
+        async with meter.SDKClient(
+            meter=m, transport=httpx.MockTransport(handler), headers={"x-trace": "example"}
+        ) as client:
+            for _ in range(2):
+                await client.post(
+                    meter.URL,
+                    headers={"authorization": "Bearer test"},
+                    json=json.loads(request(input="x" * 37000).content),
+                )
+        assert client.is_closed
+
+    asyncio.run(run())
+    assert paths == ["/v1/responses/input_tokens", "/v1/responses"] * 2
+    assert m.budget.counts == {"investigate": 2} and not m.budget.reserved
+
+
+def test_count_near_limit_allows_affordable_work():
     m = meter.SDKMeter(Allowance(0.11))
 
-    async def count(req, body):
-        return 150
+    async def send(req, **kwargs):
+        return httpx.Response(200, json={"input_tokens": 150})
 
-    monkeypatch.setattr(meter, "_count", count)
-    asyncio.run(m.before(request()))
+    req = request()
+    req.headers["Authorization"] = "Bearer test"
+    asyncio.run(m.before(req, send=send))
     assert m.budget.reserved == 105_500
     with pytest.raises(RuntimeError, match="pending"):
         asyncio.run(m.before(request()))

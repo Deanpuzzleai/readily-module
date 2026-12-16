@@ -33,7 +33,7 @@ def test_slow_reader_does_not_block_refilling_workers_or_change_order(index, mon
 
     third = Event()
 
-    def fake(db, item, *args):
+    def fake(db, item, *args, query_pool):
         if item == 0:
             assert third.wait(timeout=5)
         if item == 2:
@@ -46,6 +46,61 @@ def test_slow_reader_does_not_block_refilling_workers_or_change_order(index, mon
         list(investigate_all(index, tasks, SimpleNamespace(review_workers=2), None, None, {}))
         == tasks
     )
+
+
+def test_query_waves_preserve_rank_order_and_isolate_one_failure(index):
+    from threading import Event
+
+    item = dict(ITEM, checks=[*ITEM["checks"], dict(id="q2", text="retain records")])
+    expansion = {"alternative": "reservation notice", "competing": "storm closure"}
+    requests = []
+
+    def ask(task, instructions, payload, *args, **kwargs):
+        requests.append(encode(payload))
+        if task == "expand":
+            return expansion
+        if task == "select":
+            return {"passages": [dict(id=1, checks=[1])]}
+        return {"concerns": []}
+
+    def hits(text):
+        if text == "reservation notice":
+            raise ValueError("one query unavailable")
+        return [("doc", {"retain records": 2, "storm closure": 3}.get(text, 1))]
+
+    ai = SimpleNamespace(ask=ask, review_workers=1)
+    with connect(index) as db:
+        serial = investigate(db, item, ai, SimpleNamespace(find=hits), None, {})
+    original_inputs = requests.copy()
+    requests.clear()
+    conditions, rewrites = Event(), Event()
+
+    def reversed_hits(text):
+        if text == QUESTION:
+            assert conditions.wait(3)
+        if text == "retain records":
+            conditions.set()
+        if text == "reservation notice":
+            assert rewrites.wait(3)
+        if text == "storm closure":
+            rewrites.set()
+        return hits(text)
+
+    [(kind, result)] = investigate_all(
+        index, [("forms", item)], ai, SimpleNamespace(find=reversed_hits), None, {}
+    )
+    assert kind == "forms" and requests == original_inputs
+    for row in (serial, result):
+        trace = row["analysis"]["trace"]
+        assert trace["fallback"] == ["semantic_search"]
+        assert [c["kind"] for c in trace["channels"]] == [
+            "original",
+            "check",
+            "alternative",
+            "competing",
+        ]
+        trace.pop("elapsedMs")
+    assert result == serial
 
 
 def test_only_adjacent_duties_in_the_same_source_section_can_share_a_reader():

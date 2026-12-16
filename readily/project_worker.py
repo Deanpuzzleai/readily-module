@@ -240,7 +240,9 @@ def prepare(db, docs, warnings, publish=None, ai=None, *, control=None, vector_k
                 if publish:
                     publish.progress(status(db))
 
-            items, blocks, notices = enhance(role, pages, items, blocks, ai, report)
+            items, blocks, notices = enhance(
+                role, pages, items, blocks, ai, report, publisher=publish
+            )
             extraction_notices += len(notices)
             warnings.extend(f"{meta['code']} · {notice}" for notice in notices)
         for item in items:

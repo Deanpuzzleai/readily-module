@@ -68,7 +68,7 @@ def test_prepared_review_reuses_ordered_vectors_and_skips_published_rows(
     )
     visits = []
 
-    def investigate(db, item, ai, vectors, ranker, ranges):
+    def investigate(db, item, ai, vectors, ranker, ranges, *, query_pool):
         visits.append(item["checks"][0]["id"])
         assert vectors.locs and isinstance(vectors.locs[0], tuple)
         np.testing.assert_array_equal(vectors.matrix[0], vector)

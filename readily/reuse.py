@@ -1,5 +1,6 @@
-"""Narrow reuse boundaries for completed projects and identical policy inputs."""
+"""Narrow reuse boundaries for completed projects and identical source inputs."""
 
+import json
 import os
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -98,6 +99,88 @@ def duplicate_review(store, key):
     ):
         return
     return {"id": record["project"], "name": old["name"]}
+
+
+class GuideCache:
+    """One numeric extraction plan per unchanged guide in this workspace."""
+
+    def __init__(self, publisher, ai, pages, instructions, schema):
+        from .vertex import SYSTEM
+
+        self.publisher = publisher
+        self.openai = getattr(ai, "sdk_review", False) is True
+        self.signature = fingerprint(
+            "extract-guide",
+            runtime_version(),
+            PARSER,
+            self.openai,
+            ai.model_for("extract-guide"),
+            SYSTEM,
+            instructions,
+            schema,
+            pages,
+        )
+        # Owner pointers in review_inputs are already removed by Workspace.delete_project.
+        self.ref = publisher.workspace.db.collection("review_inputs").document(
+            "guide-" + self.signature
+        )
+
+    @classmethod
+    def open(cls, publisher, ai, pages, instructions, schema):
+        if publisher is None:
+            return None
+        try:
+            return cls(publisher, ai, pages, instructions, schema)
+        except Exception:
+            return None
+
+    def load(self):
+        try:
+            record = self.ref.get(timeout=3, retry=None).to_dict()
+            if not record:
+                return {}
+            source = self.publisher.workspace.ref(record["project"])
+            owner = source.get(timeout=3, retry=None).to_dict()["state"]
+            current = self.publisher.ref.get(timeout=3, retry=None).to_dict()["state"]
+            if (
+                owner["status"] not in {"processing", "complete"}
+                or current["status"] != "processing"
+                or not (owner["assisted"] and current["assisted"])
+                or owner["shared"] != current["shared"]
+                or owner["openai"] != self.openai
+                or current["openai"] != self.openai
+            ):
+                return {}
+            raw = record["plan"]
+            if sha256(self.signature.encode() + raw[32:]).digest() != raw[:32]:
+                return {}
+            result = json.loads(raw[32:])
+            return result if isinstance(result, dict) else {}
+        except Exception:
+            return {}
+
+    def save(self, plan):
+        try:
+            from .cloud_store import transact
+
+            body = encode(plan).encode()
+            if len(body) > 900_000:
+                return  # Keep each Firestore document comfortably below 1 MiB.
+            raw = sha256(self.signature.encode() + body).digest() + body
+
+            def save(tx):
+                state = self.publisher.ref.get(transaction=tx).to_dict()["state"]
+                if (
+                    state["status"] == "processing"
+                    and state["assisted"]
+                    and state["openai"] == self.openai
+                ):
+                    tx.set(self.ref, {"project": self.publisher.key, "plan": raw})
+
+            transact(self.publisher.workspace.db, save)
+        except Exception:
+            # A cache outage must not block a completed extraction.
+            return
 
 
 class PolicyVectors:

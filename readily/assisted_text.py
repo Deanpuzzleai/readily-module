@@ -14,6 +14,7 @@ from .project_text import (
     _flat,
     _guidance_only,
 )
+from .reuse import GuideCache
 
 
 def _obj(**fields):
@@ -107,9 +108,9 @@ def _select(row, targets, adjacent, texts, form):
     if not isinstance(parts, list) or len(parts) > 24 or (form and not parts):
         raise ValueError
     if not parts:
-        return ids, source
+        return ids, source, []
     start = sum(len(texts[i]) + 1 for i in ids if i < main)
-    phrases, end, anchored = [], 0, False
+    offsets, end, anchored = [], 0, False
     for part in parts:
         if not isinstance(part, str) or not (phrase := _flat(part)):
             raise ValueError
@@ -117,12 +118,35 @@ def _select(row, targets, adjacent, texts, form):
         if not match:
             raise ValueError
         anchored |= match.start() < start + len(texts[main]) and match.end() > start
-        phrases.append(match[0])
+        offsets.append([match.start(), match.end()])
         end = match.end()
-    selection = " ".join(phrases)
+    selection = " ".join(source[a:b] for a, b in offsets)
     if not anchored or not _terms(selection):
         raise ValueError
-    return ids, selection
+    return ids, selection, offsets
+
+
+def _replay(plan, targets, adjacent, texts):
+    """Rebuild suggestions only from this upload. Malformed plans trigger a fresh call."""
+    try:
+        rows, uncertain = plan
+        if not isinstance(rows, list) or not isinstance(uncertain, list):
+            return None
+        if any(type(i) is not int or i not in targets for i in uncertain):
+            return None
+        restored = []
+        for main, context, offsets in rows:
+            if not isinstance(offsets, list):
+                return None
+            source = " ".join(texts[i] for i in sorted({main, *context}))
+            row = dict(id=main, context=context, parts=[source[a:b] for a, b in offsets])
+            # Require the same whole-word alignment, scope and target membership.
+            if _select(row, targets, adjacent, texts, False)[2] != offsets:
+                return None
+            restored.append(row)
+        return dict(rows=restored, uncertain=uncertain)
+    except (ValueError, KeyError, TypeError, IndexError):
+        return None
 
 
 def _terms(text):
@@ -198,7 +222,7 @@ def _narrative(items, blocks, locations, selected, uncertain):
     return results, ledger
 
 
-def enhance(role, pages, items, blocks, ai, report):
+def enhance(role, pages, items, blocks, ai, report, *, publisher=None):
     """Refine a project_text.extract result. Progress is reported on the caller's thread."""
     form = role == "form"
     if form:
@@ -215,8 +239,16 @@ def enhance(role, pages, items, blocks, ai, report):
             )
         texts = {i: _flat(b["text"]) for i, b in enumerate(blocks, 1)}
 
+    cache = GuideCache.open(publisher, ai, pages, _GUIDE, _SCHEMA) if role == "guide" else None
+    cached = cache.load() if cache else {}
+    plan = {}
+
     def ask(window):
         targets, adjacent = window
+        if str(targets.start) in cached:
+            replay = _replay(cached[str(targets.start)], targets, adjacent, texts)
+            if replay is not None:
+                return replay
         payload = {
             "targets": [[i, texts[i]] for i in targets],
             "adjacent": [[i, texts[i]] for i in sorted(adjacent)],
@@ -242,20 +274,31 @@ def enhance(role, pages, items, blocks, ai, report):
             ):
                 failed += 1
                 continue
-            uncertain.update(i for i in response["uncertain"] if type(i) is int and i in targets)
+            ambiguous = [i for i in response["uncertain"] if type(i) is int and i in targets]
+            uncertain.update(ambiguous)
+            rows = []
             for row in response["rows"]:
                 try:
-                    ids, text = _select(row, targets, adjacent, texts, form)
+                    ids, text, offsets = _select(row, targets, adjacent, texts, form)
                 except (ValueError, KeyError, TypeError):
                     rejected += 1
                     continue
+                if cache:
+                    rows.append([row["id"], row["context"], offsets])
                 if text not in selected[ids]:
                     selected[ids].append(text)
+            if (
+                cache
+                and len(rows) == len(response["rows"])
+                and len(ambiguous) == len(response["uncertain"])
+            ):
+                plan[str(targets.start)] = [rows, ambiguous]
         report(first + len(batch), len(windows))
 
     # A partial split can silently lose a qualifier, a deadline or a whole action.
     # Fall back to the local version when the selected fragments drop words.
     restored = 0
+    incomplete = set()
     for ids, phrases in list(selected.items()):
         source = " ".join(texts[i] for i in ids)
         if not form:
@@ -278,6 +321,7 @@ def enhance(role, pages, items, blocks, ai, report):
                 # The selected words and all source ids verified, but the crop
                 # lost context. Keep the complete original as a candidate instead.
                 selected[ids] = [source]
+                incomplete.update(ids)
                 restored += 1
     notices = []
     if failed:
@@ -306,4 +350,10 @@ def enhance(role, pages, items, blocks, ai, report):
             results.append(item)
         return results, blocks, notices
     refined, ledger = _narrative(items, blocks, [loc for loc, _ in spans], selected, uncertain)
+    if cache:
+        for targets, _ in windows:
+            if not incomplete.isdisjoint(targets):
+                plan.pop(str(targets.start), None)
+        if plan and plan != cached:
+            cache.save(plan)
     return refined, ledger, notices
