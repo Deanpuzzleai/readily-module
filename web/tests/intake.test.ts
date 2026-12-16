@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {collectFiles, droppedFiles, emptyFiles, fileSummary, uploadProject, type DuplicatePrompt} from '../src/intake.ts'
 import {onSessionChange, resumeSession, sessionPaused} from '../src/session.ts'
-import {addObligation, aiAllowance, canUseOpenAI, changeRun, isRunning, projectMode, runActions,
+import {addObligation, aiAllowance, canUseAI, canUseOpenAI, changeRun, isRunning, projectMode, runActions,
   statusLabels, usageBreakdown, type Project} from '../src/projects.ts'
 
 test('a paused run can resume only when permitted and cancelled runs are final',()=>{
@@ -90,7 +90,19 @@ test('AI allowance respects project and available workspace limits',()=>{
   for (const aiRemaining of [0.009999,0,-1,NaN,Infinity]) assert.equal(aiAllowance({aiLimit:5,aiRemaining}),0)
 })
 
-test('OpenAI requires a confirmed balance and a sufficient project cap',()=>{
+test('uncapped projects can use AI without a meter and still require an enabled provider',()=>{
+  assert.equal(canUseAI({}),false)
+  assert.equal(canUseAI({cloud:true,aiLimit:5}),false)
+  assert.equal(canUseAI({cloud:true,aiLimit:5,aiRemaining:0}),false)
+  assert.equal(canUseAI({cloud:true,aiLimit:5,aiRemaining:1}),true)
+  const listing = {cloud:true,aiUncapped:true}
+  assert.equal(canUseAI(listing),true)
+  assert.equal(canUseOpenAI(listing),false)
+  assert.equal(canUseOpenAI({...listing,openaiAvailable:true}),true)
+  assert.equal(canUseOpenAI({...listing,openaiAvailable:true,aiRemaining:0}),true)
+})
+
+test('capped workspaces require a confirmed balance and a sufficient project cap for OpenAI',()=>{
   const listing={aiLimit:2,openaiAvailable:true}
   assert.equal(canUseOpenAI(listing),false)
   for (const aiRemaining of [0.169999,0,-1,NaN,Infinity]) assert.equal(canUseOpenAI({...listing,aiRemaining}),false)

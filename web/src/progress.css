@@ -2,7 +2,9 @@
 .prep-login { width:min(92%,400px); padding:24px }
 .prep-login p { margin:12px 0 20px; line-height:1.6; color:#435864 }
 .prep-login .row { flex-wrap:wrap }
-.preparation .panel { width:min(92%,540px);margin:clamp(30px,9vh,100px) auto;padding:clamp(24px,5vw,44px) }
+.preparation .panel { width:min(92%,540px);margin:clamp(24px,7vh,90px) auto;padding:clamp(20px,5vw,44px) }
+.prep-head { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap }
+.preparation .pf-button { margin-bottom:10px }
 .preparation h1 { margin:18px 0 10px; font-size:24px; letter-spacing:-.7px; overflow-wrap:anywhere }
 .preparation p { line-height:1.65; color:#526371; overflow-wrap:anywhere }
 .preparation .primary { margin-top:20px }
@@ -18,13 +20,13 @@
 .preparation .muted { font-size:13px }
 .prep-state { margin:18px 0 5px }
 .run-actions { display:flex; align-items:center; gap:6px; flex:none }
-.run-actions button { background:white; color:var(--brand); border:1px solid #b4d4c8; min-height:30px; padding:0 10px; font-size:12px; gap:5px }
+.run-actions button { background:white; color:var(--brand); border:1px solid #b4d4c8; min-height:32px; padding:0 10px; font-size:12px; gap:5px }
 .run-actions button:enabled:hover { border-color:#579c8e }
-.run-actions .run-cancel { background:transparent; border-color:transparent; color:#704239 }
+.run-actions .run-cancel { border-color:#e1c7bf; color:#923823 }
 .run-actions .run-cancel:enabled:hover { background:#fff5f0; border-color:#dbc7c1 }
 .run-actions .run-resume { background:var(--brand); border-color:var(--brand); color:white }
 .run-actions .run-resume:enabled:hover { background:#005147 }
-.preparation .run-actions { margin-top:20px }
+.preparation .run-actions { gap:10px }
 .preparation .run-actions button { min-height:38px; padding-inline:15px; font-size:13px }
 .run-dialog { width:min(92%,430px); overflow-wrap:anywhere; color:#162d34 }
 .run-dialog .row { margin-top:22px; flex-wrap:wrap; justify-content:flex-end }
@@ -35,9 +37,11 @@
   padding:14px 18px; gap:16px; line-height:1.55; box-shadow:0 5px 20px #142d3317 }
 .run-error button { margin-left:auto; text-decoration:underline }
 @media (max-width:420px) {
+  .prep-symbol { width:42px; height:42px }
+  .preparation .run-actions { gap:6px }
   .run-dialog .row { flex-direction:column; align-items:stretch }
-  .run-actions button { padding-inline:8px }
-  .run-actions svg { display:none }
+  .run-actions button { padding-inline:7px; min-height:36px; gap:4px }
+  .preparation .run-actions button { padding-inline:8px }
 }
 @media (prefers-reduced-motion:no-preference) {
   .prep-symbol .lucide-loader-circle { animation:prep-spin 1.2s linear infinite }

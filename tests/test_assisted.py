@@ -503,7 +503,7 @@ def test_trace_tracks_all_lanes_and_rejections_without_raw_queries_or_clues(inde
     )
 
 
-def test_selection_outage_uses_verified_wording_matches_and_preserves_publication_order(
+def test_selection_outage_withholds_unreviewed_matches_and_preserves_publication_order(
     index,
 ):
     ai = SimpleNamespace(ask=Mock(side_effect=RuntimeError("private provider details")))
@@ -513,12 +513,11 @@ def test_selection_outage_uses_verified_wording_matches_and_preserves_publicatio
     with connect(index) as db:
         for kind, result in rows:
             verify(db, result)
-            assert kind == "forms" and result["evidence"] and "decision" not in result
+            assert kind == "forms" and not result["evidence"] and "decision" not in result
             assert result["analysis"]["status"] == "unavailable"
             assert result["analysis"]["trace"]["fallback"] == [
                 "expand",
                 "select",
-                "wording_only",
             ]
             assert not result["analysis"]["conflicts"] and "private" not in str(result)
 
@@ -540,7 +539,7 @@ def test_missing_expansion_and_malformed_analysis_do_not_abort_the_worker(index,
     [(kind, result)] = investigate_all(index, tasks, ai, vectors, None, {})
     assert kind == "guides" and result["analysis"]["status"] == status
     assert not result["analysis"]["followUp"] and not result["analysis"]["conflicts"]
-    assert bool(result["evidence"]) == (status == "unavailable")
+    assert not result["evidence"]
 
 
 def test_empty_valid_selection_is_not_an_outage_or_a_finding(index):

@@ -67,6 +67,90 @@ async def test_stop_before_claim_is_idempotent_and_cancel_is_final(api):
     assert api.jobs == [key]
 
 
+async def test_project_delete_is_scoped_and_removes_durable_results(api):
+    key, url = await submit(api)
+    store = api.store
+    other, other_url = await submit(api)
+    for name in (key, other):
+        cloud_worker.run(store, name, api.root)
+        ref = store.ref(name)
+        for group in ("drafts", "additions", "traces"):
+            ref.collection(group).document("one").set({"data": b"test"})
+        ref.update({"policyCache": [name, "common"]})
+        store.bucket[name + "/items/large"] = b"large"
+        store.bucket["derived/policy-vectors/v1/" + name] = b"vectors"
+        store.db.collection("review_inputs").document(name).set({"project": name})
+    store.bucket["derived/policy-vectors/v1/common"] = b"common"
+    meter = store.db.collection("meter").document("inference")
+    meter.set({"used": 123})
+    with store.index(key) as folder:
+        assert (folder / "project.sqlite").exists()
+    # A different project's object path must never be trusted as a deletion target.
+    store.ref(key).collection("files").document("bad").set({"blob": other + "/index.sqlite"})
+    other_files = {k: v for k, v in store.bucket.items() if k.startswith(other + "/")}
+    other_data = (await api.client.get(other_url)).json()
+    assert (await api.client.delete(url)).status_code == 409
+    assert (await api.client.delete(url + "/permanent")).status_code == 204
+    assert (await api.client.get(url)).status_code == 404
+    assert (await api.client.delete(url + "/permanent")).status_code == 404
+    assert not any(k.startswith(key + "/") for k in store.bucket)
+    assert not any(path[:2] == ("projects", key) for path in store.db.records)
+    assert key not in store.cache
+    assert "derived/policy-vectors/v1/" + key not in store.bucket
+    assert store.bucket["derived/policy-vectors/v1/common"] == b"common"
+    assert store.bucket["derived/policy-vectors/v1/" + other] == b"vectors"
+    assert meter.get().to_dict() == {"used": 123}
+    assert [s.to_dict() for s in store.db.collection("review_inputs").stream()] == [
+        {"project": other}
+    ]
+    assert other_files and all(store.bucket[k] == v for k, v in other_files.items())
+    assert (await api.client.get(other_url)).json() == other_data
+
+
+@pytest.mark.parametrize("state", ["uploading", "queued", "processing", "pausing", "cancelling"])
+async def test_delete_rejects_unsettled_projects(api, state):
+    key, url = await submit(api)
+    api.store.ref(key).update({"state.status": state})
+    assert (await api.client.delete(url + "/permanent")).status_code == 409
+    assert len(api.store.files(key)) == 3
+    assert api.store.ref(key).get().to_dict()["state"]["status"] == state
+
+
+async def test_failed_cleanup_stays_blocked_until_retried(api, monkeypatch):
+    key, url = await submit(api)
+    assert (await api.client.post(url + "/pause")).json()["status"] == "paused"
+    store = api.store
+    original = cloud_store._delete_object
+    target = next(iter(store.bucket))
+
+    def interrupted(obj):
+        if obj.name == target:
+            raise OSError("temporary failure")
+        original(obj)
+
+    monkeypatch.setattr(cloud_store, "_delete_object", interrupted)
+    assert (await api.client.delete(url + "/permanent")).status_code == 503
+    assert (await api.client.get(PROJECTS)).json()["projects"][0]["status"] == "deleting"
+    assert (await api.client.get(url + "/files")).status_code == 404
+    assert (await api.client.post(url + "/resume")).status_code == 404
+    assert (await api.client.get(url)).status_code == 404
+    monkeypatch.setattr(cloud_store, "_delete_object", original)
+    assert (await api.client.delete(url + "/permanent")).status_code == 204
+    assert not store.bucket and not store.db.records
+
+
+async def test_cancelled_project_can_be_removed_only_after_settlement(api):
+    key, url = await submit(api)
+    assert (await api.client.post(url + "/cancel")).json()["status"] == "cancelled"
+    api.store.ref(key).update({"hold": 123})
+    assert (await api.client.delete(url + "/permanent")).status_code == 409
+    api.store.ref(key).update({"hold": 0})
+    assert (await api.client.delete(url + "/permanent")).status_code == 204
+    cloud_worker.run(api.store, key, api.root)  # A delayed worker cannot revive a deleted project.
+    assert not api.store.bucket
+    assert not api.store.ref(key).get().exists
+
+
 async def test_pause_after_publication_reuses_snapshot_and_retains_results(api, monkeypatch):
     key, url = await submit(api)
     original = cloud_store.Publisher.item_ready
@@ -119,11 +203,13 @@ async def test_resume_submission_failure_restores_paused_state(api):
     assert api.store.finish_stop(key, launch_failed=True)["status"] == "processing"
 
 
-async def test_ai_stop_blocks_new_calls_and_carries_usage_into_resume(api, monkeypatch):
+@pytest.mark.parametrize("uncapped", [True, False])
+async def test_ai_stop_blocks_new_calls_and_carries_usage_into_resume(api, monkeypatch, uncapped):
     from readily.vertex import Allowance
 
     monkeypatch.setenv("READILY_AI_TOTAL", "1")
     monkeypatch.setenv("READILY_AI_LIMIT", "1")
+    monkeypatch.setenv("READILY_AI_UNCAPPED", "1" if uncapped else "0")
     key, url = await submit(api)
     api.store.ref(key).update({"state.assisted": True})
     limits = []
@@ -134,8 +220,9 @@ async def test_ai_stop_blocks_new_calls_and_carries_usage_into_resume(api, monke
 
     def simulated(folder, root, db, *, publish, ai, control):
         budget = ai.budget
-        budget.hold("review", 150_000)
-        budget.settle(150_000, 125_000, False, task="review")
+        cost = 7_125_000 if uncapped else 125_000
+        budget.hold("review", cost + 25_000)
+        budget.settle(cost + 25_000, cost, False, task="review")
         if len(limits) == 1:
             api.store.control(key, "pause")
             publish.last_check = 0
@@ -149,10 +236,42 @@ async def test_ai_stop_blocks_new_calls_and_carries_usage_into_resume(api, monke
     assert (await api.client.get(url)).json()["project"]["status"] == "paused"
     assert (await api.client.post(url + "/resume")).status_code == 200
     cloud_worker.run(api.store, key, api.root)
-    assert limits == [1, 0.875]
-    stats = api.store.ref(key).get().to_dict()["state"]["ai"]
-    assert stats["estimatedUSD"] == 0.25 and stats["limitUSD"] == 1
-    assert stats["calls"]["review"] == 2 and api.store.ai_remaining() == 0.75
+    record = api.store.ref(key).get().to_dict()
+    stats = record["state"]["ai"]
+    assert stats["calls"]["review"] == 2 and not stats["capped"]
+    assert not cloud_store.unsettled(record)
+    if uncapped:
+        assert limits == [None, None] and stats["limitUSD"] is None
+        assert stats["estimatedUSD"] == 14.25
+        assert record["charged"] == 14_250_000
+        api.store.allowance(key, 1_000, reservation=record["reservation"])
+        meter = api.store.db.collection("meter").document("inference")
+        assert meter.get().to_dict()["used"] == 14_250_000
+    else:
+        assert limits == [1, 0.875] and stats["limitUSD"] == 1
+        assert stats["estimatedUSD"] == 0.25 and api.store.ai_remaining() == 0.75
+
+
+async def test_uncapped_requires_server_opt_in_and_still_requires_provider_choice(api, monkeypatch):
+    monkeypatch.setenv("READILY_ACCESS", "shared")
+    monkeypatch.setenv("READILY_AI_UNCAPPED", "1")
+    monkeypatch.setenv("READILY_OPENAI", "1")
+    api.store.db.collection("meter").document("inference").set({"used": 10_000_000})
+    app = FastAPI()
+    app.include_router(cloud_app.router(api.store, submit=api.jobs.append))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://localhost"
+    ) as client:
+        listing = (await client.get(PROJECTS)).json()
+        assert listing["aiUncapped"] and listing["openaiAvailable"]
+        assert "aiLimit" not in listing and "aiRemaining" not in listing
+        for params in ("", "?assisted=true", "?assisted=true&openai=true"):
+            result = await client.post(PROJECTS + params, json={"name": "Review"})
+            assert result.status_code == 201
+            assert result.json()["assisted"] == bool(params)
+            assert result.json()["openai"] == ("openai" in params)
+        monkeypatch.setenv("READILY_METER", "operator")
+        assert not cloud_store.uncapped_ai()
 
 
 async def test_openai_project_uses_sdk_for_both_routes_and_publishes_verified_quotes(
@@ -332,6 +451,17 @@ async def test_duplicate_upload_never_queues_twice_and_fresh_review_only_reuses_
     assert (await api.client.post(url)).status_code == 202
     cloud_worker.run(api.store, key, api.root)
     assert len(embeds) == 3
+    # Reconstruct legacy cache membership from the checkpoint. The newer
+    # project's shared vectors must remain until the last user deletes them.
+    api.store.ref(first).update({"policyCache": None})
+    cache = api.store.ref(second).get().to_dict()["policyCache"]
+    assert len(cache) == 1
+    name = "derived/policy-vectors/v1/" + cache[0]
+    for old in (first, second):
+        assert (await api.client.delete(f"{PROJECTS}/{old}/permanent")).status_code == 204
+        assert name in api.store.bucket
+    assert (await api.client.delete(f"{PROJECTS}/{key}/permanent")).status_code == 204
+    assert name not in api.store.bucket
 
 
 @pytest.mark.parametrize("recover", [True, False])
@@ -813,7 +943,9 @@ async def test_usage_reservations_share_one_meter_across_projects(api, monkeypat
     assert store.ref(first).get().to_dict()["charged"] == 10_001
 
 
-async def test_unavailable_provider_falls_back_to_labeled_policy_search(api, monkeypatch):
+async def test_unavailable_provider_keeps_items_without_substituting_keyword_results(
+    api, monkeypatch
+):
     from readily import vertex
 
     monkeypatch.setenv("READILY_AI_TOTAL", "1")
@@ -833,12 +965,13 @@ async def test_unavailable_provider_falls_back_to_labeled_policy_search(api, mon
     cloud_worker.run(api.store, key, api.root)
     view = (await api.client.get(url)).json()
     assert view["project"]["status"] == "complete" and view["cursor"] == 3
-    assert view["project"]["mode"] == "Policy search"
+    assert view["project"]["mode"] == "AI-assisted review"
     assert view["forms"][0]["analysis"]["status"] == "unavailable"
-    assert view["forms"][0]["evidence"]
+    assert not view["forms"][0]["evidence"]
+    assert view["project"]["unavailableItems"] == 3
 
 
-async def test_exhausted_ai_budget_falls_back_without_provider_calls(api, monkeypatch):
+async def test_exhausted_capped_workspace_never_downgrades_to_text(api, monkeypatch):
     from readily import vertex
 
     monkeypatch.setattr(vertex, "VertexReview", lambda *_: pytest.fail("Unexpected AI access"))
@@ -848,8 +981,8 @@ async def test_exhausted_ai_budget_falls_back_without_provider_calls(api, monkey
     api.store.ref(key).update({"state.assisted": True})
     cloud_worker.run(api.store, key, api.root)
     view = (await api.client.get(url)).json()
-    assert view["project"]["status"] == "complete" and view["cursor"] == 3
-    assert any("budget" in line.lower() for line in view["project"]["warnings"])
+    assert view["project"]["status"] == "failed" and view["cursor"] == 0
+    assert "unavailable" in view["project"]["error"]
 
 
 async def test_shared_application_requires_password_and_pins_assistance_at_creation(
@@ -874,12 +1007,17 @@ async def test_shared_application_requires_password_and_pins_assistance_at_creat
     ) as client:
         assert "Workspace UI" not in (await client.get("/")).text
         assert (await client.get(PROJECTS)).status_code == 401
+        assert (await client.delete(PROJECTS + "/" + "a" * 32 + "/permanent")).status_code == 401
         assert (await client.post(PROJECTS, json={"name": "Draft"})).status_code == 401
         assert (await client.post("/auth/login", data={"password": password})).status_code == 303
         assert (await client.get("/")).text == "Workspace UI"
         listing = (await client.get(PROJECTS)).json()
         assert listing["shared"] and listing["aiLimit"] == 0
-        result = await client.post(PROJECTS + "?assisted=true", json={"name": "Review"})
+        blocked = await client.post(
+            PROJECTS + "?assisted=true&aiUncapped=true", json={"name": "Review"}
+        )
+        assert blocked.status_code == 409
+        result = await client.post(PROJECTS, json={"name": "Review"})
         assert result.json()["assisted"] is False
         assert (await client.post("/auth/logout")).status_code == 303
         assert (await client.get(PROJECTS)).status_code == 401

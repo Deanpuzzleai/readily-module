@@ -433,6 +433,9 @@ def _build(folder, db, warnings, publish, ai, control):
         from .reuse import PolicyVectors
 
         cache = PolicyVectors(publish.workspace.bucket, files, keys) if publish else None
+        if cache is not None:
+            # Register cache use before a stop can interrupt indexing.
+            publish.ref.update({"policyCache": list(cache.groups)})
 
         def notify(done, total):
             if control:
@@ -534,8 +537,8 @@ def process(folder, root, db, *, publish=None, ai=None, control=None):
             ai = CachedReview(ai)
     if resume:
         forms, guides, vectors = _restore(db, state, ai)
-        if vectors is None:
-            ai = None
+        if vectors is None and (ai is not None or state.get("mode") == "AI-assisted review"):
+            raise InputError("The AI review could not be restored. Completed items are preserved.")
     else:
         forms, guides, vectors = _build(folder, db, warnings, publish, ai, control)
     if control:
@@ -599,17 +602,11 @@ def process(folder, root, db, *, publish=None, ai=None, control=None):
             db,
             control,
             warnings,
-            mode="Policy search"
-            if unavailable == len(forms) + len(guides)
-            else "AI-assisted review",
+            mode="AI-assisted review",
             incompleteItems=incomplete,
             ai=ai.stats() if isinstance(ai, CachedReview) else ai.budget.stats(),
         )
         return
-    wording_only = resume and state.get("mode") == "AI-assisted review"
-    if wording_only and done < len(forms) + len(guides):
-        warnings.append("AI was unavailable on resume. Some results use wording matches only.")
-        warnings = list(dict.fromkeys(warnings))
     search = Search(db, reranker=ranker)
     for kind, item in tasks:
         if control:
@@ -618,27 +615,14 @@ def process(folder, root, db, *, publish=None, ai=None, control=None):
         label = "question" if kind == "forms" else "obligation"
         progress(db, detail=f"Checking policy excerpts for {label} {item['number']}.")
         result = search.review(item)
-        if wording_only:
-            result["analysis"] = dict(
-                status="unavailable",
-                conflicts=[],
-                followUp=False,
-                note="AI was unavailable on resume. Check these wording matches manually.",
-            )
         verify(db, result)
         result = curate(result, ranges)
         if control:
             control()
-        if wording_only:
-            incomplete += 1
-            unavailable += 1
-            update(db, incompleteItems=incomplete, unavailableItems=unavailable, warnings=warnings)
         append(db, kind, result)
         if publish:
             publish.item_ready(status(db), kind, result)
-    _complete(
-        db, control, warnings, mode="Policy search" if wording_only and not done else state["mode"]
-    )
+    _complete(db, control, warnings, mode=state["mode"])
 
 
 def run(folder, root):

@@ -53,7 +53,17 @@ def remember_completed(store, files, state):
         return
     try:
         key = _manifest((f.to_dict() for f in files), state)
-        store.db.collection("review_inputs").document(key).set({"project": state["id"]})
+        from .cloud_store import transact
+
+        ref = store.ref(state["id"])
+        pointer = store.db.collection("review_inputs").document(key)
+
+        def save(tx):
+            current = ref.get(transaction=tx).to_dict() or {}
+            if current.get("state", {}).get("status") == "complete":
+                tx.set(pointer, {"project": state["id"]})
+
+        transact(store.db, save)
     except Exception:
         # A missing optimization must never turn a successful publication into a failure.
         return

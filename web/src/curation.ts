@@ -26,7 +26,7 @@ export function rankedHits(hits:Excerpt[], exclude?:Excerpt[]) {
 }
 
 export function wordingOnly(item:EvidenceItem) {
-  return !item.analysis || item.analysis.status==='unavailable'
+  return !item.analysis || (item.analysis.status==='unavailable' && item.evidence.length>0)
 }
 
 // Comparison captions are assembled by the server from two verified phrases.
@@ -80,7 +80,9 @@ export function comparisonReview(item:EvidenceItem, checks?:string[]) {
         ? 'Text search found possible exceptions. Check the wording in context.'
         : 'Text search only. Read the surrounding policy for limits or exceptions.'
     }
-    if (analysis.status==='unavailable') return 'AI comparison unavailable. Wording matches only. Check the source in context.'
+    if (analysis.status==='unavailable') return evidence.length
+      ? 'AI comparison unavailable. Wording matches only. Check the source in context.'
+      : 'Evidence review unavailable.'
     if (analysis.status==='partial') return 'AI comparison incomplete. Check the excerpts for other differences.'
     if (!evidence.length) return 'No policy excerpts to compare.'
     if (!pairs.length) return 'AI flagged no differences in the reviewed excerpts.'

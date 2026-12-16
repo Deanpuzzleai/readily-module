@@ -20,12 +20,12 @@ function Confirm({action,project,close,accept}:{
     <p><strong>{project.name}</strong></p>
     <div id="run-explain">
       {cancel ? <>
-        <p>Cancellation is final. Completed items and saved drafts will stay available.</p>
-        {runActions(project).includes('pause') && <p>Choose Pause instead if you want to continue later.</p>}
+        <p>You can’t resume a cancelled run. Uploaded files, completed items and saved drafts will stay in this project.</p>
+        {runActions(project).includes('pause') && <p>To continue later, go back and choose Pause.</p>}
         {project.assisted && <p>AI requests already sent may still incur charges.</p>}
       </> : <>
         <p>{project.resumeNote || 'Completed items and saved drafts will stay in this project.'}</p>
-        {project.assisted && <p>Continuing may use more of the AI budget.</p>}
+        {project.assisted && <p>Resuming may send additional AI requests.</p>}
       </>}
       {project.shared && <p>This change applies to everyone in the workspace.</p>}
     </div>
@@ -36,7 +36,7 @@ function Confirm({action,project,close,accept}:{
   </dialog>
 }
 
-export function RunControls({project, refresh}:{project:Project, refresh:()=>void}) {
+export function RunControls({project, refresh}:{project:Project, refresh:(updated?:Project)=>void}) {
   const [busy, setBusy] = useState<RunAction>()
   const [confirm, ask] = useState<'resume'|'cancel'>()
   const [error, warn] = useState('')
@@ -45,14 +45,15 @@ export function RunControls({project, refresh}:{project:Project, refresh:()=>voi
     ask(undefined)
     warn('')
     setBusy(action)
+    let updated:Project|undefined
     try {
-      await changeRun(project,action)
+      updated=await changeRun(project,action)
     } catch (e) {
       warn(e instanceof Error && e.name==='Error' ? e.message :
         'Could not confirm the change. Check the latest project status before trying again.')
     } finally {
       // Another tab or a finishing worker may have advanced while the POST was in flight.
-      refresh()
+      refresh(updated)
       setBusy(undefined)
     }
   }
@@ -62,7 +63,7 @@ export function RunControls({project, refresh}:{project:Project, refresh:()=>voi
       const {name,Icon}=actions[action]
       return <button key={action} type="button" aria-label={name+' analysis'} className={'run-'+action}
         disabled={!!busy} onClick={()=>action==='pause' ? void send(action) : ask(action)}>
-        <Icon size={13}/>{name}{action===busy && '…'}
+        <Icon size={14} fill="currentColor" aria-hidden="true"/>{name}{action===busy && '…'}
       </button>
     })}
     {confirm && choices.includes(confirm) && createPortal(<Confirm project={project} action={confirm}

@@ -51,7 +51,7 @@ class Allowance:
     """Exact microdollar ledger. Optional external holds round up independently."""
 
     def __init__(self, dollars, *, meter=None):
-        self.limit = int(Decimal(str(dollars)) * 1_000_000)
+        self.limit = None if dollars is None else int(Decimal(str(dollars)) * 1_000_000)
         self._reserved = self._spent = Decimal(0)
         self._meter = meter
         self.control = None
@@ -77,6 +77,8 @@ class Allowance:
 
     def _fits(self, cost):
         # Called under the allowance lock. In-flight reservations are temporary.
+        if self.limit is None:
+            return True
         if self._spent + cost > self.limit:
             self.capped = True
             raise RuntimeError("Model budget reached")
@@ -145,7 +147,7 @@ class Allowance:
                 },
                 vectorCacheHits=self.vector_hits,
                 estimatedUSD=float(self._spent / 1_000_000),
-                limitUSD=self.limit / 1e6,
+                limitUSD=None if self.limit is None else self.limit / 1e6,
                 capped=self.capped,
             )
 

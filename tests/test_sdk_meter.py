@@ -23,9 +23,10 @@ def result(**override):
     return dict(model=meter.ASTRA, status="completed", usage=usage) | override
 
 
-def test_real_httpx_hooks_meter_serial_turns_and_round_durable_spending_up():
+@pytest.mark.parametrize("limit", [None, 2])
+def test_real_httpx_hooks_meter_serial_turns_and_round_durable_spending_up(limit):
     external = Mock()
-    balance = Allowance(2, meter=external)
+    balance = Allowance(limit, meter=external)
     m = meter.SDKMeter(balance)
 
     def handler(req):
@@ -45,6 +46,7 @@ def test_real_httpx_hooks_meter_serial_turns_and_round_durable_spending_up():
 
     asyncio.run(run())
     stats = balance.stats()
+    assert stats["limitUSD"] == limit
     assert stats["calls"] == {"investigate": 2}
     assert stats["cachedInputTokens"] == {"investigate": 142}
     assert stats["cacheWriteTokens"] == {"investigate": 40}

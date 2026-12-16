@@ -7,14 +7,14 @@ export type Project = {
   assisted?:boolean
   openai?:boolean
   ai?:{
-    estimatedUSD:number,capped:boolean,limitUSD?:number,
+    estimatedUSD:number,capped:boolean,limitUSD?:number|null,
     estimatedUSDByStage?:Record<string,number>,responseCacheHits?:Record<string,number>,
   }
   reusedPolicyVectors?:number
   vectorCount?:number
   id: string
   name: string
-  status: 'uploading' | 'queued' | 'processing' | 'pausing' | 'paused' | 'cancelling' | 'cancelled' | 'complete' | 'failed'
+  status: 'uploading' | 'queued' | 'processing' | 'pausing' | 'paused' | 'cancelling' | 'cancelled' | 'complete' | 'failed' | 'deleting'
   canResume?: boolean
   resumeNote?: string
   stage: string
@@ -33,7 +33,7 @@ export type Project = {
 }
 export type Listing = {
   projects:Project[], cloud?:boolean, shared?:boolean,
-  aiLimit?:number, aiRemaining?:number, openaiAvailable?:boolean,
+  aiUncapped?:boolean, aiLimit?:number, aiRemaining?:number, openaiAvailable?:boolean,
 }
 
 export const OPENAI_MIN_USD = 0.17
@@ -41,6 +41,7 @@ export const OPENAI_MIN_USD = 0.17
 export const statusLabels:Record<Project['status'],string> = {
   uploading:'Uploading', queued:'Queued', processing:'Processing', pausing:'Pausing',
   paused:'Paused', cancelling:'Cancelling', cancelled:'Cancelled', complete:'Complete', failed:'Needs attention',
+  deleting:'Deletion pending',
 }
 export function isRunning(status:Project['status']) {
   return status==='queued' || status==='processing' || status==='pausing' || status==='cancelling'
@@ -83,9 +84,14 @@ export function aiAllowance({aiLimit=0,aiRemaining=aiLimit}:Pick<Listing,'aiLimi
   return Number.isFinite(aiLimit) && Number.isFinite(aiRemaining) && amount>=0.01 ? amount : 0
 }
 
-export function canUseOpenAI(listing:Pick<Listing,'aiLimit'|'aiRemaining'|'openaiAvailable'>) {
-  return listing.openaiAvailable===true && Number.isFinite(listing.aiRemaining)
-    && aiAllowance(listing)>=OPENAI_MIN_USD
+export function canUseAI(listing:Pick<Listing,'aiUncapped'|'aiLimit'|'aiRemaining'|'cloud'>) {
+  return listing.aiUncapped===true ||
+    (aiAllowance(listing)>0 && (!listing.cloud || Number.isFinite(listing.aiRemaining)))
+}
+
+export function canUseOpenAI(listing:Pick<Listing,'aiUncapped'|'aiLimit'|'aiRemaining'|'openaiAvailable'>) {
+  return listing.openaiAvailable===true && (listing.aiUncapped===true ||
+    (Number.isFinite(listing.aiRemaining) && aiAllowance(listing)>=OPENAI_MIN_USD))
 }
 
 export function projectMode(project:Pick<Project,'mode'|'openai'>) {

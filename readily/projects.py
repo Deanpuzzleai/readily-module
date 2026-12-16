@@ -4,14 +4,17 @@ import asyncio
 import json
 import mimetypes
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from hashlib import sha256
 from html import escape
 from pathlib import Path
+from threading import Lock
 from urllib.parse import quote
 from uuid import uuid4
 
@@ -36,6 +39,7 @@ from .sources import encode
 MAX_FILE = 50 * 1024**2
 MAX_PROJECT = 2 * 1024**3
 MAX_FILES = 1000
+DELETABLE_STATES = {"paused", "cancelled", "complete", "failed", "deleting"}
 
 
 def check_origin(request: Request):
@@ -238,6 +242,9 @@ def pdf_response(db, doc, read_bytes, *, library=False):
 
 
 def run_worker(folder, source_root):
+    # A queued project can be cancelled and deleted before the executor wakes.
+    if not (folder / "project.sqlite").is_file():
+        return
     try:
         args = [
             sys.executable,
@@ -252,8 +259,11 @@ def run_worker(folder, source_root):
             return
     except (OSError, subprocess.TimeoutExpired):
         pass
-    with connect(folder) as db:
-        stopped(db, interrupted={"queued", "processing"})
+    try:
+        with connect(folder) as db:
+            stopped(db, interrupted={"queued", "processing"})
+    except FileNotFoundError:
+        return
 
 
 def router(root: Path, source_root: Path, *, launch=None):
@@ -261,13 +271,35 @@ def router(root: Path, source_root: Path, *, launch=None):
     root.mkdir(parents=True, exist_ok=True)
     api = APIRouter(prefix="/api/projects", dependencies=[Depends(check_origin)])
     queue = ThreadPoolExecutor(max_workers=1, thread_name_prefix="project")
+    lifecycle = Lock()
 
-    def directory(key):
+    def project_path(key):
         if re.fullmatch("[a-f0-9]{32}", key):
             path = root / key
-            if path.resolve().parent == root and (path / "project.sqlite").is_file():
+            db = path / "project.sqlite"
+            if (
+                not path.is_symlink()
+                and not path.is_junction()
+                and path.resolve() == path
+                and db.is_file()
+                and not db.is_symlink()
+                and db.stat().st_nlink == 1
+            ):
                 return path
+
+    def directory(key):
+        if path := project_path(key):
+            return path
         raise HTTPException(404, "Project unavailable.")
+
+    @contextmanager
+    def read_project(key):
+        with lifecycle:
+            folder = directory(key)
+            with connect(folder) as db:
+                if status(db)["status"] == "deleting":
+                    raise HTTPException(404, "Project unavailable.")
+                yield folder, db
 
     def submit(folder):
         if launch is not None:
@@ -277,12 +309,11 @@ def router(root: Path, source_root: Path, *, launch=None):
 
     def projects():
         for entry in root.glob("*/project.sqlite"):
-            if (
-                re.fullmatch("[a-f0-9]{32}", entry.parent.name)
-                and entry.parent.resolve().parent == root
-            ):
-                with connect(entry.parent) as db:
-                    yield status(db)
+            if folder := project_path(entry.parent.name):
+                with connect(folder) as db:
+                    state = status(db)
+                if state["id"] == folder.name:
+                    yield state
 
     # A queued job is claimed by exactly one worker using BEGIN IMMEDIATE.
     for p in projects():
@@ -296,7 +327,8 @@ def router(root: Path, source_root: Path, *, launch=None):
 
     @api.get("")
     def listing():
-        active = [p for p in projects() if p["status"] != "uploading"]
+        with lifecycle:
+            active = [p for p in projects() if p["status"] != "uploading"]
         return {
             "projects": sorted(active, key=lambda p: p["created"], reverse=True),
         }
@@ -317,51 +349,53 @@ def router(root: Path, source_root: Path, *, launch=None):
     def get(key: str, after: int = 0):
         if not 0 <= after <= 2**31 - 1:
             raise HTTPException(400, "Invalid cursor.")
-        with connect(directory(key)) as db:
+        with read_project(key) as (_, db):
             return changes(db, after)
 
     @api.get("/{key}/events")
     def events(key: str, after: int = 0):
-        folder = directory(key)
         if not 0 <= after <= 2**31 - 1:
             raise HTTPException(400, "Invalid cursor.")
 
         def next_update(cursor):
-            with connect(folder) as db:
+            with read_project(key) as (_, db):
                 return changes(db, cursor, single=True)
 
-        async def stream():
+        async def stream(value):
             cursor, last, idle = after, None, 0
             while True:
-                value = await run_in_threadpool(next_update, cursor)
                 state = value["project"]
                 if cursor != value["cursor"] or last != state:
                     cursor, last, idle = value["cursor"], state, 0
                     yield "data: " + encode(value) + "\n\n"
-                if cursor < state["forms"] + state["guides"]:
-                    continue
-                if state["status"] in {"failed", "complete", "paused", "cancelled"}:
-                    return
-                idle += 1
-                if idle % 125 == 0:
-                    yield ": alive\n\n"
-                await asyncio.sleep(0.08)
+                if cursor >= state["forms"] + state["guides"]:
+                    if state["status"] in DELETABLE_STATES:
+                        return
+                    idle += 1
+                    if idle % 125 == 0:
+                        yield ": alive\n\n"
+                    await asyncio.sleep(0.08)
+                try:
+                    value = await run_in_threadpool(next_update, cursor)
+                except HTTPException as exc:
+                    if exc.status_code == 404:
+                        return  # Another tab deleted the project.
+                    raise
 
         return StreamingResponse(
-            stream(),
+            stream(next_update(after)),
             media_type="text/event-stream",
             headers={"X-Accel-Buffering": "no"},
         )
 
     @api.get("/{key}/files")
     def files(key: str):
-        with connect(directory(key)) as db:
+        with read_project(key) as (_, db):
             return {"files": inventory(db)}
 
     @api.get("/{key}/files/{doc}")
     def original(key: str, doc: str):
-        folder = directory(key)
-        with connect(folder) as db:
+        with read_project(key) as (folder, db):
             return pdf_response(
                 db, doc, lambda: (folder / (doc + ".pdf")).read_bytes(), library=True
             )
@@ -432,6 +466,53 @@ def router(root: Path, source_root: Path, *, launch=None):
         if not any(folder.iterdir()):
             folder.rmdir()
 
+    @api.delete("/{key}/permanent", status_code=204)
+    def delete_project(key: str):
+        with lifecycle:
+            folder = directory(key)
+            try:
+                for path in folder.glob("*.sqlite*"):
+                    if path.is_symlink() or path.is_junction() or path.stat().st_nlink > 1:
+                        raise HTTPException(404, "Project unavailable.")
+                with connect(folder) as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    state = status(db)
+                    if state["id"] != key:
+                        raise HTTPException(404, "Project unavailable.")
+                    if state["status"] not in DELETABLE_STATES:
+                        raise HTTPException(409, "Pause or cancel the analysis before deleting.")
+                    with worker_lock(folder) as acquired:
+                        if not acquired:
+                            raise HTTPException(
+                                409, "The worker is still stopping. Try again shortly."
+                            )
+                        update(
+                            db,
+                            status="deleting",
+                            stage="Deleting",
+                            canResume=False,
+                            detail="Deletion incomplete. Retry from Projects.",
+                        )
+                # Windows needs both SQLite handles closed. Keep the committed
+                # state until last so a locked file leaves a retryable project.
+                if folder.resolve(strict=True) != root / key:
+                    raise HTTPException(404, "Project unavailable.")
+                for path in folder.iterdir():
+                    if path.name == "project.sqlite":
+                        continue
+                    if path.is_symlink() or not path.is_dir():
+                        path.unlink(missing_ok=True)
+                    elif path.is_junction():
+                        path.rmdir()
+                    elif path.resolve(strict=True) == path:
+                        shutil.rmtree(path)
+                    else:
+                        raise HTTPException(503, "Could not verify the project directory.")
+                (folder / "project.sqlite").unlink()
+                folder.rmdir()
+            except (OSError, sqlite3.OperationalError) as exc:
+                raise HTTPException(503, "Could not finish deletion. Retry from Projects.") from exc
+
     @api.post("/{key}/start", status_code=202)
     def start(key: str):
         folder = directory(key)
@@ -453,8 +534,7 @@ def router(root: Path, source_root: Path, *, launch=None):
         return state
 
     def control(key, action):
-        folder = directory(key)
-        with connect(folder) as db:
+        with lifecycle, connect(folder := directory(key)) as db:
             db.execute("BEGIN IMMEDIATE")
             state = status(db)
             patch = control_changes(state, action)
@@ -479,7 +559,7 @@ def router(root: Path, source_root: Path, *, launch=None):
 
     @api.get("/{key}/documents/{doc}/pages/{n}")
     def page(key: str, doc: str, n: int):
-        with connect(directory(key)) as db:
+        with read_project(key) as (_, db):
             data = read_page(db, doc, n) if 1 <= n < 2**31 else None
             if not data:
                 raise HTTPException(404, "Page unavailable.")
@@ -487,23 +567,26 @@ def router(root: Path, source_root: Path, *, launch=None):
 
     @api.get("/{key}/documents/{doc}/pdf")
     def pdf(key: str, doc: str):
-        folder = directory(key)
-        with connect(folder) as db:
+        with read_project(key) as (folder, db):
             return pdf_response(db, doc, lambda: (folder / (doc + ".pdf")).read_bytes())
+
+    def query(key, method, *args):
+        with read_project(key) as (folder, _):
+            return {"hits": method(folder, *args)}
 
     @api.post("/{key}/search")
     async def search(key: str, request: Request):
         from .project_index import manual
 
         q = await body_text(request, "q", 2, 300)
-        return {"hits": await run_in_threadpool(manual, directory(key), q)}
+        return await run_in_threadpool(query, key, manual, q)
 
     @api.post("/{key}/related")
     async def alternatives(key: str, request: Request):
         from .project_index import related
 
         args = await related_request(request)
-        return {"hits": await run_in_threadpool(related, directory(key), *args)}
+        return await run_in_threadpool(query, key, related, *args)
 
     return api
 

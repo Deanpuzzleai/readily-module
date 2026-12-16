@@ -30,6 +30,20 @@ class Ref:
     def stream(self):
         return [Ref(self.records, p).get() for p in self.records if p[:-1] == self.path]
 
+    def where(self, field, op, value):
+        assert op == "=="
+        return SimpleNamespace(
+            stream=lambda: [row for row in self.stream() if row.to_dict().get(field) == value]
+        )
+
+    def collections(self):
+        return [
+            self.collection(name) for name in {p[-2] for p in self.records if p[:-2] == self.path}
+        ]
+
+    def list_documents(self):
+        return [row.reference for row in self.stream()]
+
     def get_all(self, refs):
         return [ref.get() for ref in reversed(refs)]
 
@@ -67,6 +81,9 @@ class Batch:
 
     def update(self, ref, data):
         self.writes.append(partial(ref.update, data))
+
+    def delete(self, ref):
+        self.writes.append(ref.delete)
 
     def commit(self):
         for write in self.writes:

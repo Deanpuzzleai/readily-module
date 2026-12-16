@@ -23,7 +23,9 @@ Open **Form review** to compare a question with the cited wording. Switch to **O
 
 ### Control an analysis
 
-Use **Pause** to stop scheduling work. Requests already sent can finish and incur charges. **Resume** keeps the project budget and continues after the last published item using the saved extraction and index. If you pause during preparation, that stage starts again using the uploaded files. **Cancel** ends the analysis permanently. Completed results and drafts remain available for review and partial export. In a shared workspace, these actions affect everyone.
+Use **Pause** to stop scheduling work. Requests already sent can finish and incur charges. **Resume** continues after the last published item using the saved extraction and index. If you pause during preparation, that stage starts again using the uploaded files. **Cancel** ends the analysis permanently. Completed results and drafts remain available for review and partial export. In a shared workspace, these actions affect everyone.
+
+To remove an entire project, open **Projects**, select the trash icon beside its name and confirm **Delete project**. Pause or cancel a running analysis first. Deletion removes the project’s files, index, review records and drafts from the workspace. If cleanup is interrupted, choose **Retry deletion**. Cloud Storage’s recovery policy still applies to deleted objects.
 
 ## Architecture
 
@@ -44,7 +46,7 @@ flowchart TD
     J -->|Review items| D
 ```
 
-Cloud projects use Vertex AI embeddings and Gemini when AI assistance is enabled. The optional OpenAI workflow uses GPT-6.2 Sol for search expansion and GPT-6.3 Astra for obligation extraction and evidence review. Eight workers investigate independent items and publish them in source order. An agent can search for missing material, read adjacent text or finish. Up to three independent reads can run together within a turn. The server reconstructs citations from source offsets. If the AI allowance runs out, the workspace continues with text search.
+Cloud projects use Vertex AI embeddings and Gemini when AI assistance is enabled. The optional OpenAI workflow uses GPT-6.2 Sol for search expansion and GPT-6.3 Astra for obligation extraction and evidence review. Eight workers investigate independent items and publish them in source order. An agent can search for missing material, read adjacent text or finish. Up to three independent reads can run together within a turn. The server reconstructs citations from source offsets. If AI evidence selection fails, Readily flags the item for manual review. Reviewers can also choose text search when creating a project.
 
 ## Evidence benchmark
 

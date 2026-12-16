@@ -115,29 +115,30 @@ function RunStatus({project,ready,reconnecting,details,actions}: {
 }) {
   const {status,stage,detail,done,total,warnings} = project
   const failed = status === 'failed'
-  const running = isRunning(status)
-  const paused = status==='paused', cancelled = status==='cancelled'
-  const attention = failed || warnings.length>0 || project.ai?.capped
-  const title = reconnecting ? 'Reconnecting' : failed ? 'Processing stopped' :
+  const pause = status==='paused' || status==='pausing'
+  const cancel = status==='cancelled' || status==='cancelling'
+  const active = status==='processing' || status==='queued'
+  const attention = failed || warnings.length>0 || (project.ai?.capped && project.ai.limitUSD!==null)
+  const Icon = cancel ? CircleStop : pause ? CirclePause : reconnecting ? WifiOff :
+    active ? LoaderCircle : status==='complete' ? CircleCheck : CircleAlert
+  const title = reconnecting && active ? 'Reconnecting' : failed ? 'Processing stopped' :
     status==='processing' ? stage : status==='complete' ? 'Processing complete' : statusLabels[status]
   const detailText = reconnecting ? 'Showing the last results received.' :
-    failed ? project.error || detail : cancelled ? 'Completed items and drafts remain available.' :
-    status==='complete' ? projectMode(project) : detail
-  return <div className={'ev-run' + (failed || reconnecting || paused || cancelled ? ' ev-stale' : '')}>
+    failed ? project.error || detail : status==='cancelled' ? 'Files, completed items and saved drafts remain available.' :
+    status==='complete' ? project.mode : detail
+  return <div className={'ev-run' + (reconnecting || (!active && status!=='complete') ? ' ev-stale' : '')}>
     <div className="ev-run-content">
       <div className="ev-run-project">
         <strong className="ev-project-name" title={project.name}>{project.name}</strong>
         <ProjectFiles project={project}/>
       </div>
       <div className="ev-run-status" role="status" aria-atomic="true">
-        {reconnecting ? <WifiOff size={16}/> : failed ? <CircleAlert size={16}/> :
-          cancelled ? <CircleStop size={16}/> : paused ? <CirclePause size={16}/> :
-          running ? <LoaderCircle className="ev-spin" size={16}/> : <CircleCheck size={16}/>}
-        <strong>{title}</strong>
+        <Icon className={Icon===LoaderCircle ? 'ev-spin' : undefined} size={17} aria-hidden="true"/>
+        <strong title={title}>{title}</strong>
         {detailText && <span title={detailText}>{detailText}</span>}
       </div>
       <div className="ev-run-count">
-        {(running || paused) && !reconnecting && <>
+        {(active || (status==='paused' && total > 0)) && !reconnecting && <>
           <progress aria-label={stage} value={total ? done : undefined} max={total || 1}/>
           {total > 0 && <span>{done} / {total}</span>}
         </>}
@@ -396,14 +397,14 @@ function Desk({data,project,reconnecting,saved,update,cloud,actions}: Props & {
       <p>{projectMode(project)} · {project.documents} documents</p>
       {project.shared && <p>Anyone with the workspace password can view files and edit drafts.</p>}
       {project.ai && <p>{project.openai==null
-        ? 'AI helps identify requirements and compare policy wording.'
+        ? 'Review the wording of any AI suggestions against the source documents.'
         : project.openai
-        ? 'OpenAI GPT-6.3 Astra analyzes excerpts and GPT-6.2 Sol expands searches.'
-        : 'Gemini 3.1 Flash-Lite analyzes excerpts.'} You decide what to cite.</p>}
+        ? 'This project was configured to use OpenAI GPT-6.3 Astra for evidence review and GPT-6.2 Sol for search expansion.'
+        : 'This project was configured to use Gemini 3.1 Flash-Lite for evidence review.'} You decide what to cite.</p>}
       {project.ai && <p>Estimated AI usage · {project.ai.estimatedUSD>0 && project.ai.estimatedUSD<0.01
         ? 'Under $0.01' : '$'+project.ai.estimatedUSD.toFixed(2)}
         {project.ai.limitUSD!=null && ' of $'+project.ai.limitUSD.toFixed(2)}
-        {project.ai.capped && ' · Budget limit reached'}</p>}
+        {project.ai.capped && project.ai.limitUSD!==null && ' · An earlier request exceeded the remaining AI allowance.'}</p>}
       <ProcessingCosts project={project}/>
       {project.status==='failed' && <p className="error">{project.error || project.detail}</p>}
       {project.warnings.map((warning,i)=><p className="caution" key={i}>{warning}</p>)}

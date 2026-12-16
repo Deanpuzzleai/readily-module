@@ -11,22 +11,20 @@ $ErrorActionPreference = "Stop"
 $service = 'readily'
 $bucket = "$Project-reviews"
 $mode = 'private'
-$modelLimit = 16
-$modelTotal = 16
+$modelSettings = 'READILY_AI_LIMIT=16,READILY_AI_TOTAL=16'
 $access = @('--no-allow-unauthenticated')
 if ($Shared) {
     $service = 'readily-shared'
     $bucket = "$Project-shared-reviews"
     $mode = 'shared'
-    $modelLimit = 3
-    $modelTotal = 6
+    $modelSettings = 'READILY_AI_UNCAPPED=1'
     $access = @('--no-allow-unauthenticated','--set-secrets=READILY_GATE=readily-shared-gate:latest')
 }
 if ($OpenLogin -and !$Shared) {throw 'Only the password-gated deployment can expose a login page.'}
 $worker = "$service-worker@$Project.iam.gserviceaccount.com"
 $web = "$service-web@$Project.iam.gserviceaccount.com"
 $image = "$Region-docker.pkg.dev/$Project/readily/app@$Digest"
-$envs = "GOOGLE_CLOUD_PROJECT=$Project,READILY_BUCKET=$bucket,READILY_DATABASE=$service,READILY_ACCESS=$mode,READILY_AI_LIMIT=$modelLimit,READILY_AI_TOTAL=$modelTotal"
+$envs = "GOOGLE_CLOUD_PROJECT=$Project,READILY_BUCKET=$bucket,READILY_DATABASE=$service,READILY_ACCESS=$mode,$modelSettings"
 $job = "projects/$Project/locations/$Region/jobs/$service-worker"
 $workerSecrets = @('--clear-secrets')
 if ($OpenAISecretVersion) {

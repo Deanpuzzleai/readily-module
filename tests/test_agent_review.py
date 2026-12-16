@@ -206,7 +206,8 @@ def test_hosted_investigation_preserves_initial_expansion_and_degrades_safely(in
     assert trace["channels"][0]["kind"] == "original"
     assert "private provider error" not in encode(result)
     if outage:
-        assert trace["fallback"] == ["investigate", "wording_only"]
+        assert trace["fallback"] == ["investigate"]
+        assert result["evidence"] == []
         assert result["analysis"]["status"] == "unavailable"
     else:
         assert result["analysis"]["status"] == "complete"

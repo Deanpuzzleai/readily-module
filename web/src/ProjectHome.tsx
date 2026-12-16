@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
 import {
   ArrowRight, BookOpen, Check, ChevronDown, ChevronRight, ClipboardList,
-  FileText, FolderOpen, FolderUp, Cloud, HardDrive, LoaderCircle, LogOut, Mail, Plus, Users, X,
+  FileText, FolderOpen, FolderUp, Cloud, HardDrive, LoaderCircle, LogOut, Mail, Plus, Trash2, Users, X,
 } from 'lucide-react'
-import { aiAllowance, canUseOpenAI, isRunning, OPENAI_MIN_USD, statusLabels, type Listing, type Role } from './projects'
+import { canUseAI, canUseOpenAI, isRunning, statusLabels, type Listing, type Project, type Role } from './projects'
 import { Brand } from './Brand'
+import { DeleteProject } from './DeleteProject'
 import { collectFiles, droppedFiles, emptyFiles, fileSummary, regulatory, sizeLabel, uploadProject, type DuplicatePrompt } from './intake'
 import './projects.css'
 
@@ -97,8 +98,11 @@ function DropArea({role, files, disabled, update, reading, maxMiB}: {
   </section>
 }
 
-function ProjectLinks({projects, shared, busy}:Listing & {busy:boolean}) {
+type HomeProps = Listing & {onDeleted:(id:string)=>void}
+
+function ProjectLinks({projects, shared, cloud, busy, onDeleted}:HomeProps & {busy:boolean}) {
   const [expanded, show] = useState(false)
+  const [selected, select] = useState<Project>()
   const available = projects.filter(p=>p.status!=='uploading').sort((a,b)=>
     Number(b.forms+b.guides>0)-Number(a.forms+a.guides>0) || b.created.localeCompare(a.created))
   if (!available.length) return null
@@ -112,16 +116,28 @@ function ProjectLinks({projects, shared, busy}:Listing & {busy:boolean}) {
     <div className="ph-projects">
       {available.slice(0,expanded ? available.length : 3).map(p=>{
         const n = p.forms+p.guides
-        return <a key={p.id} className="panel" title={p.name} href={'#project/'+p.id}>
+        const retry = p.status==='deleting'
+        const label = (retry ? 'Retry deletion of ' : 'Delete project ')+p.name
+        const info = <>
           <span className={'ph-dot '+p.status}/>
           <span><b>{p.name}</b>
-            <small>{statusLabels[p.status]} · {n} {n===1?'item':'items'} ready</small>
+            <small>{retry ? 'Retry deletion' : statusLabels[p.status]+' · '+n+(n===1?' item':' items')+' ready'}</small>
             {isRunning(p.status) && p.total>0 && <progress aria-label={p.stage} value={p.done} max={p.total}/>}
           </span>
-          <ChevronRight size={16}/>
-        </a>
+        </>
+        return <div key={p.id} className="panel ph-card">
+          {retry ? <button className="ph-open ph-retry" aria-label={label} aria-haspopup="dialog" onClick={()=>select(p)}>
+            {info}<Trash2 size={16}/>
+          </button> : <>
+            <a className="ph-open" title={p.name} href={'#project/'+p.id}>{info}<ChevronRight size={16}/></a>
+            <button className="ph-delete" aria-label={label} title="Delete project"
+              aria-haspopup="dialog" onClick={()=>select(p)}><Trash2 size={16}/></button>
+          </>}
+        </div>
       })}
     </div>
+    {selected && <DeleteProject project={selected} cloud={cloud} shared={shared}
+      close={()=>select(undefined)} onDeleted={onDeleted}/>}
   </section>
 }
 
@@ -132,7 +148,7 @@ function DuplicateReview({name,error,choose}:DuplicatePrompt) {
     onCancel={e=>{e.preventDefault();choose('cancel')}}>
     <h2 id="duplicate-heading">These files were already reviewed</h2>
     <p id="duplicate-info">Open <strong>{name}</strong> to see its results and saved work.
-      A new review keeps decisions separate and runs the analysis again, using AI budget if enabled.</p>
+      A new review runs the analysis again and keeps decisions separate.</p>
     {error && <p className="error" role="alert">{error}</p>}
     <div className="row">
       <button type="button" className="primary" onClick={()=>choose('reuse')}>Open existing review</button>
@@ -142,18 +158,17 @@ function DuplicateReview({name,error,choose}:DuplicatePrompt) {
   </dialog>
 }
 
-export function ProjectHome(listing:Listing) {
+export function ProjectHome(listing:HomeProps) {
   const {cloud,shared,aiLimit=0} = listing
-  const allowance = aiAllowance(listing)
-  const balanceKnown = Number.isFinite(listing.aiRemaining)
-  // The meter tracks microdollars. Display only whole cents available to spend.
-  const amount = (Math.floor(Math.round(allowance*1e6)/1e4)/100).toFixed(2)
+  const aiEnabled = listing.aiUncapped===true || aiLimit>0
+  const aiAvailable = canUseAI(listing)
+  const enableOpenAI = canUseOpenAI(listing)
   const maxMiB=cloud ? 30 : 50
   const [name, changeName] = useState('')
-  const [assisted, setAssisted] = useState(allowance>0)
-  const [openai, setOpenai] = useState(false)
-  const showOpenAI = assisted && allowance>0 && listing.openaiAvailable===true
-  const enableOpenAI = assisted && canUseOpenAI(listing)
+  // Polling can change availability. Only the reviewer can change the selected mode.
+  const [mode, setMode] = useState<'text'|'gemini'|'openai'>(aiEnabled ? 'gemini' : 'text')
+  const assisted = mode!=='text'
+  const openai = mode==='openai'
   const [docs, setDocs] = useState(emptyFiles)
   const [pending, setPending] = useState(0)
   const [sent, setSent] = useState<number|null>(null)
@@ -168,10 +183,7 @@ export function ProjectHome(listing:Listing) {
     {text:'Regulatory PDFs', ok:!!sources, n:sources},
   ]
   const ready = !limit && !pending && requirements.every(r=>r.ok)
-
-  useEffect(()=>{
-    if (!enableOpenAI) setOpenai(false)
-  },[enableOpenAI])
+    && (!assisted || aiAvailable) && (!openai || enableOpenAI)
 
   useEffect(()=>{
     document.title = 'Projects · Readily'
@@ -192,12 +204,11 @@ export function ProjectHome(listing:Listing) {
     setSent(0)
     setError('')
     try {
-      const id = await uploadProject(name, docs, ctrl.signal, setSent, allowance>0 && assisted, enableOpenAI && openai, setDuplicate)
+      const id = await uploadProject(name, docs, ctrl.signal, setSent, assisted, openai, setDuplicate)
       if (id && !ctrl.signal.aborted) location.hash = 'project/' + id
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not upload. Please try again.')
     } finally {
-      setOpenai(false)
       setSent(null)
       controller.current = null
     }
@@ -218,7 +229,7 @@ export function ProjectHome(listing:Listing) {
     </div></header>
     <main>
       {shared && <p className="ph-disclosure"><Users size={17}/><span>
-        <strong>Shared workspace.</strong> Anyone with the password can open files and edit drafts. Upload only documents cleared for this audience.
+        <strong>Shared workspace.</strong> Anyone with the password can open files, edit drafts and delete projects. Upload only documents cleared for this audience.
       </span></p>}
       <ProjectLinks {...listing} busy={busy}/>
       <div className="ph-heading">
@@ -254,30 +265,35 @@ export function ProjectHome(listing:Listing) {
               <progress value={sent} max={count} aria-label="PDFs uploaded"/>
             </div> : <p>{pending ? 'Checking your files…' :
               count ? count + (count===1?' PDF':' PDFs') + ' · ' + sizeLabel(bytes) : `Text-based PDFs · Up to ${maxMiB} MiB each`}</p>}
-            {!busy && (allowance>0 ? <div className="ph-ai">
+            {!busy && aiAvailable && <div className="ph-ai">
               <label>
-                <input type="checkbox" checked={assisted} onChange={e=>setAssisted(e.target.checked)}
+                <input type="checkbox" checked={assisted} onChange={e=>setMode(e.target.checked?'gemini':'text')}
                   aria-describedby="ph-ai-info"/>AI-assisted review
               </label>
               <p id="ph-ai-info">{assisted
                 ? <>Google Vertex AI (US) processes PDF text for search.
-                  {!(enableOpenAI && openai) && ' Gemini 3.1 Flash-Lite reviews excerpts.'}</>
+                  {!openai && ' Gemini 3.1 Flash-Lite reviews excerpts.'}</>
                 : 'Text search only. No documents are sent to AI providers.'}</p>
-              {showOpenAI && <>
+              {assisted && (enableOpenAI || openai) && <>
                 <label>
-                  <input type="checkbox" autoComplete="off" checked={enableOpenAI && openai}
-                    disabled={!enableOpenAI} onChange={e=>setOpenai(e.target.checked)}
+                  <input type="checkbox" autoComplete="off" checked={openai}
+                    onChange={e=>setMode(e.target.checked?'openai':'gemini')}
                     aria-describedby="ph-openai-info"/>Use OpenAI for this project
                 </label>
-                <p id="ph-openai-info">{enableOpenAI
+                <p id="ph-openai-info" role="status">{enableOpenAI
                   ? <>Send questions and PDF excerpts to OpenAI with response storage off.
                     GPT-6.2 Sol expands searches. GPT-6.3 Astra extracts obligations and reviews evidence.</>
-                  : balanceKnown ? <>OpenAI requires at least ${OPENAI_MIN_USD.toFixed(2)} for this project.</>
-                  : 'OpenAI is unavailable until the workspace balance can be verified.'}</p>
+                  : 'OpenAI is temporarily unavailable. Wait or deselect it to use Gemini.'}</p>
               </>}
-              {assisted && <p><strong>{balanceKnown ? <>AI budget up to ${amount}.</>
-                : <>Project cap ${amount}. Workspace balance unavailable.</>}</strong> At the limit, review continues with text search only.</p>}
-            </div> : aiLimit>0 && <p className="ph-ai" role="status">AI budget unavailable. This review will use wording matches only.</p>)}
+            </div>}
+            {!busy && !aiAvailable && (aiEnabled || assisted) && <div className="ph-ai">
+              <p id="ph-text-info" role="status">AI-assisted review is temporarily unavailable.
+                {assisted ? ' Wait or choose text search to continue.' : ' No documents will be sent to AI providers.'}</p>
+              <label>
+                <input type="checkbox" checked={!assisted} onChange={e=>setMode(e.target.checked?'text':'gemini')}
+                  aria-describedby="ph-text-info"/>Use text search only
+              </label>
+            </div>}
             {(error || limit) && <div role="alert" className="ph-warning">{limit || error}</div>}
             <button type="submit" className="primary" disabled={!ready||busy}>
               {busy ? <><LoaderCircle size={17} className="ph-spin"/>Preparing project</> : <>Start review<ArrowRight size={17}/></>}

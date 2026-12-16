@@ -30,8 +30,8 @@
 .ev-details { color: var(--brand); border: 1px solid #bbdacf }
 .ev-details:hover { background: #fff }
 .ev-run-content:has(.run-actions) .ev-run-project { max-width:26% }
-.ev-run-status strong { overflow:hidden; text-overflow:ellipsis }
-.ev-run-status span { min-width:0; flex-shrink:100 }
+.ev-run-status strong { flex:none; max-width:calc(100% - 26px); overflow:hidden; text-overflow:ellipsis }
+.ev-run-status span { min-width:0 }
 @media (min-width:881px) and (max-width:1170px) {
   .ev-run-content:has(.run-actions) { gap:10px }
   .ev-run-content:has(.run-actions) .ev-run-count progress { display:none }
@@ -163,8 +163,8 @@
   .ev-run-count { grid-column: 1/-1; grid-row: 3; width: 100% }
   .ev-run-count progress { flex: 1 }
   .ev-run-count strong { margin-left: auto; padding: 3px 7px }
-  .ev-run-content:not(:has(progress)) .ev-run-status { grid-column: 1 }
-  .ev-run-content:not(:has(progress)) .ev-run-count { grid-column: 2; grid-row: 2 }
+  .ev-run-content:not(:has(progress,.run-actions)) .ev-run-status { grid-column: 1 }
+  .ev-run-content:not(:has(progress,.run-actions)) .ev-run-count { grid-column: 2; grid-row: 2 }
   .ev-run-content:not(:has(.ev-warnings,.ev-details)) .ev-run-project { grid-column: 1/-1 }
   .desk nav button { gap: 5px; padding: 0 2px }
   .desk .section-head { flex-wrap: wrap }
@@ -191,7 +191,7 @@
   .ev-run-content:has(.run-actions) .ev-run-count strong { margin-left:auto }
 }
 @media (max-width:470px) {
-  .ev-run-content:has(.run-actions) .ev-run-status span { display:none }
+  .ev-run-status span { display:none }
 }
 .source-context { background: #fff9e9; white-space: normal }
 .source-context mark { font-weight: 700; background: #ffe18a }

@@ -15,7 +15,7 @@ from .embeddings import query_input
 from .lexical import lexical_terms
 from .policy_spans import passage
 from .privacy import has_credentials
-from .project_index import Search, _features, _windows, lexical, match_terms, page
+from .project_index import _features, _windows, lexical, match_terms, page
 from .project_store import connect
 from .ranking import weave
 from .sources import encode
@@ -564,13 +564,14 @@ def investigate(db, item, ai, vectors, ranker, ranges, *, prepared=None, shared=
             raise ValueError("Retrieval unavailable")
         result = _review(db, item, ai, trace, *plan, shared)
     except (ValueError, RuntimeError):
-        trace["fallback"].append("wording_only")
-        result = Search(db).review(item)
+        # Preserve the question and its source. Never substitute unreviewed keyword
+        # matches for a failed evidence selection.
+        result = dict(item, evidence=[], coverage=dict(pages=0, policies=0))
         result["analysis"] = dict(
             status="unavailable",
             conflicts=[],
             followUp=False,
-            note="Showing wording matches. Check these passages manually.",
+            note="AI could not review this item. Search the policies manually.",
         )
     trace["elapsedMs"] = round((monotonic() - started) * 1000)
     trace["selected"] = [e["id"] for e in result["evidence"]]

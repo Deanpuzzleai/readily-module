@@ -89,19 +89,17 @@ def test_prepared_review_reuses_ordered_vectors_and_skips_published_rows(
     ai.vector.side_effect = ai.ask.side_effect = AssertionError("Repeated a paid preparation call")
     monkeypatch.setattr(worker, "_extract", Mock(side_effect=AssertionError("Reparsed PDF")))
     progress(review, status="queued")
-    worker.process(tmp_path, tmp_path, review, ai=ai if model_available else None)
+    if not model_available:
+        with pytest.raises(worker.InputError, match="AI review could not be restored"):
+            worker.process(tmp_path, tmp_path, review, ai=None)
+        assert status(review)["forms"] == 1 and status(review)["guides"] == 0
+        assert visits == ["form1.1"]
+        return
+    worker.process(tmp_path, tmp_path, review, ai=ai)
     state = status(review)
     assert state["status"] == "complete" and state["done"] == 3
-    if model_available:
-        assert visits == ["form1.1", "guide1.1", "form2.1"]
-        assert state["incompleteItems"] == 1
-    else:
-        assert visits == ["form1.1"]
-        assert state["incompleteItems"] == 3 and state["unavailableItems"] == 2
-        last = json.loads(review.execute("SELECT item FROM results WHERE seq=3").fetchone()[0])
-        assert "regulatoryContext" not in last
-        assert last["analysis"]["status"] == "unavailable"
-        assert "wording matches" in last["analysis"]["note"]
+    assert visits == ["form1.1", "guide1.1", "form2.1"]
+    assert state["incompleteItems"] == 1
     assert [
         (kind, json.loads(raw)["number"])
         for kind, raw in review.execute("SELECT kind,item FROM results ORDER BY seq")

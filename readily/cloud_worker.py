@@ -7,6 +7,8 @@ from shutil import copyfile
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
+from fastapi import HTTPException
+
 from .cloud_store import OPENAI_MIN_USD, Publisher, clients, upload_time
 from .project_store import SCHEMA, connect, status
 from .project_worker import InputError, InterruptedReview, process
@@ -56,9 +58,14 @@ def _open_inputs(publisher, files, state, db):
 
 
 def run(workspace, key, root):
-    state, claimed = workspace.transition(
-        key, "queued", "processing", "Reading PDFs", "Fetching PDFs."
-    )
+    try:
+        state, claimed = workspace.transition(
+            key, "queued", "processing", "Reading PDFs", "Fetching PDFs."
+        )
+    except HTTPException as exc:
+        if exc.status_code == 404:
+            return  # Cancelled and deleted while this job was starting.
+        raise
     if not claimed:
         return
     ref = workspace.ref(key)
@@ -70,20 +77,17 @@ def run(workspace, key, root):
             reservation = uuid4().hex
             limit = workspace.allowance(key, reservation=reservation)
             use_openai = state.get("openai") is True
-            if limit >= (OPENAI_MIN_USD if use_openai else 0.01):
-                try:
-                    ai = review_client(limit, openai=use_openai)
-                except Exception:
-                    workspace.allowance(key, 0, reservation=reservation)
-                    state["warnings"].append(
-                        "AI initialization failed. This project uses wording matches."
-                    )
-            else:
+            if limit is not None and limit < (OPENAI_MIN_USD if use_openai else 0.01):
                 if limit:
                     workspace.allowance(key, 0, reservation=reservation)
-                state["warnings"].append(
-                    "No AI budget available. This project uses wording matches."
-                )
+                raise InputError("AI assistance is unavailable. Existing items are preserved.")
+            try:
+                ai = review_client(limit, openai=use_openai)
+            except Exception:
+                workspace.allowance(key, 0, reservation=reservation)
+                raise InputError(
+                    "The AI service could not start. Existing items are preserved."
+                ) from None
         with TemporaryDirectory(prefix="readily-") as folder:
             folder = Path(folder)
             publisher = Publisher(workspace, key, folder, previous)

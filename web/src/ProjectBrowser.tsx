@@ -21,7 +21,9 @@ function Preparation({project:p, message, actions}:{project?:Project, message:st
   const failed = p?.status==='failed'
   const cancelled = p?.status==='cancelled'
   const paused = p?.status==='paused'
-  const Icon = failed || message ? CircleAlert : paused ? CirclePause : cancelled ? CircleStop : LoaderCircle
+  const stopping = p?.status==='pausing' || p?.status==='cancelling'
+  const Icon = failed || message ? CircleAlert : paused || p?.status==='pausing' ? CirclePause :
+    cancelled || p?.status==='cancelling' ? CircleStop : LoaderCircle
   const stages = ['Reading PDFs','Building index','Extracting items','Finding evidence']
   const current = stages.indexOf(p?.stage ?? '')
   return <div className="preparation">
@@ -30,10 +32,13 @@ function Preparation({project:p, message, actions}:{project?:Project, message:st
       <a href="#projects" className="link"><ArrowLeft size={15}/>Projects</a>
     </div></header>
     <section className="panel" aria-live="polite">
-      <div className="prep-symbol"><Icon size={24}/></div>
-      <h1>{p?.name ?? 'Opening project'}</h1>
+      <div className="prep-head">
+        <div className="prep-symbol"><Icon size={24}/></div>
+        {actions}
+      </div>
+      <h1>{p?.name ?? (message ? 'Project unavailable' : 'Opening project')}</h1>
       {p && <ProjectFiles project={p}/>}
-      {p && (paused || cancelled || p.status==='pausing' || p.status==='cancelling') &&
+      {p && (paused || cancelled || stopping) &&
         <h2 className="prep-state">{statusLabels[p.status]}</h2>}
       <p>{message || p?.error || p?.detail || 'Checking progress…'}</p>
       {p && !failed && !cancelled && <>
@@ -42,14 +47,14 @@ function Preparation({project:p, message, actions}:{project?:Project, message:st
           {stage}
           {i===current && !!p.total && <small>{p.done} / {p.total}</small>}
         </li>)}</ol>
-        <progress aria-label={p.stage} max={p.total || 1} value={p.total ? p.done : undefined}/>
+        {(!paused && !stopping || !!p.total) &&
+          <progress aria-label={p.stage} max={p.total || 1} value={p.total ? p.done : undefined}/>}
         {paused ? <p className="muted">{p.resumeNote}</p> :
-          p.status==='pausing' || p.status==='cancelling' ? <p className="muted">Waiting for current work to stop.</p> :
+          stopping ? <p className="muted">Waiting for current work to stop.</p> :
           <p className="muted">Review opens as soon as the first item is ready. You can return from Projects at any time.</p>}
-        {actions}
       </>}
       {p?.warnings.map(w=><p className="caution" key={w}>{w}</p>)}
-      {(failed || cancelled) && <a className="primary" href="#projects">Back to projects</a>}
+      {(failed || cancelled || (!p && message)) && <a className="primary" href="#projects">Back to projects</a>}
     </section>
   </div>
 }
@@ -121,13 +126,17 @@ function ProjectView({id}:Props) {
     async function poll() {
       try {
         const response = await projectFetch(path+(id ? '?after='+cursor : ''), {signal:ctrl.signal,cache:'no-store'})
+        if (ctrl.signal.aborted) return
         if (id && response.status===404) {
-          warn('Project unavailable. Check the project list.')
+          latest.current=undefined
+          setReview(undefined)
+          warn('This project may have been deleted. Check the project list.')
           return
         }
         if (!response.ok) throw Error()
         if (!id) {
           const list:Listing = await response.json()
+          if (ctrl.signal.aborted) return
           setListing(list)
           warn('')
           timer=window.setTimeout(poll, list.projects.some(p=>isRunning(p.status))?2000:15000)
@@ -149,13 +158,27 @@ function ProjectView({id}:Props) {
   },[id,attempt])
   if (!id && listing) return <>
     {message && <div role="alert" className="caution">{message}</div>}
-    <ProjectHome {...listing}/>
+    <ProjectHome {...listing} onDeleted={key=>{
+      setListing(current=>current && {...current,projects:current.projects.filter(p=>p.id!==key)})
+      refresh()
+    }}/>
   </>
-  const actions = review && <RunControls project={review.project} refresh={refresh}/>
+  function onChange(updated?:Project) {
+    // Show the acknowledged state even if reconnecting is slow. Don't roll back
+    // a newer transition already delivered by the event stream.
+    const current = latest.current
+    if (updated && current && current.project.status===review?.project.status &&
+        updated.forms+updated.guides>=current.cursor) {
+      latest.current={...current,project:updated,receiving:updated.forms+updated.guides>current.cursor}
+      setReview(latest.current)
+    }
+    refresh()
+  }
+  const actions = review && <RunControls project={review.project} refresh={onChange}/>
   if (review?.data) {
     const {project, data,receiving} = review
     const scope = {id:project.id, name:project.name, partial:receiving || project.status !== 'complete'}
-    return <EvidenceDesk data={{...data,project:scope}} project={receiving ? {...project,status:'processing',
+    return <EvidenceDesk data={{...data,project:scope}} project={receiving && project.status==='complete' ? {...project,status:'processing',
       stage:'Receiving completed items',detail:'',done:review.cursor} : project} reconnecting={!!message} actions={actions}/>
   }
   if (!id && !message) return <p className="notice">Opening projects…</p>

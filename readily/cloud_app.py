@@ -13,7 +13,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
-from .cloud_store import OPENAI_MIN_USD, clients
+from .cloud_store import OPENAI_MIN_USD, clients, uncapped_ai
 from .privacy import has_credentials
 from .project_index import manual, related
 from .project_store import connect, read_page
@@ -124,16 +124,18 @@ def router(store, submit=launch):
     limit = float(os.getenv("READILY_AI_LIMIT", "0"))
     if not math.isfinite(limit) or limit < 0:
         limit = 0
-    openai_available = os.getenv("READILY_OPENAI") == "1" and limit > 0
+    uncapped = uncapped_ai()
+    openai_available = os.getenv("READILY_OPENAI") == "1" and (uncapped or limit > 0)
 
     @api.get("")
     def listing():
-        remaining = store.ai_remaining() if limit > 0 else None
+        remaining = store.ai_remaining() if not uncapped and limit > 0 else None
         return {
             "projects": store.list_projects(),
             "cloud": True,
             "shared": shared,
-            "aiLimit": limit,
+            "aiUncapped": uncapped,
+            **({} if uncapped else {"aiLimit": limit}),
             "openaiAvailable": openai_available,
             **({"aiRemaining": remaining} if remaining is not None else {}),
         }
@@ -142,14 +144,12 @@ def router(store, submit=launch):
     async def create(request: Request, assisted: bool = False, openai: bool = False):
         if openai and not (assisted and openai_available):
             raise HTTPException(400, "OpenAI requires AI assistance and an enabled workspace.")
-        if openai:
+        if assisted and not uncapped:
             remaining = await run_in_threadpool(store.ai_remaining)
-            if remaining is None or min(remaining, limit) < OPENAI_MIN_USD:
-                raise HTTPException(
-                    409, "OpenAI budget unavailable. Check the balance or use policy search."
-                )
+            if remaining is None or min(remaining, limit) < (OPENAI_MIN_USD if openai else 0.01):
+                raise HTTPException(409, "AI assistance is unavailable. Try again later.")
         return await run_in_threadpool(
-            store.create, await body_text(request, "name", 1, 100), assisted and limit > 0, openai
+            store.create, await body_text(request, "name", 1, 100), assisted, openai
         )
 
     @api.get("/{key}/files")
@@ -176,6 +176,10 @@ def router(store, submit=launch):
     @api.delete("/{key}", status_code=204)
     def discard(key: str):
         store.discard(key)
+
+    @api.delete("/{key}/permanent", status_code=204)
+    def delete_project(key: str):
+        store.delete_project(key)
 
     @api.post("/{key}/start", status_code=202)
     def start(key: str, fresh: bool = False):
@@ -245,7 +249,12 @@ def router(store, submit=launch):
                     if idle % 10 == 0:
                         yield ": alive\n\n"
                     await asyncio.sleep(1)
-                current = await run_in_threadpool(store.changes, key, cursor)
+                try:
+                    current = await run_in_threadpool(store.changes, key, cursor)
+                except HTTPException as exc:
+                    if exc.status_code == 404:
+                        return
+                    raise
 
         return StreamingResponse(
             stream(),

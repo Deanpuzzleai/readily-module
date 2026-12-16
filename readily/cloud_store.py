@@ -6,10 +6,12 @@ import os
 import re
 import sqlite3
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from functools import lru_cache
 from hashlib import sha256
+from itertools import batched
 from pathlib import Path
 from random import uniform
 from tempfile import TemporaryDirectory
@@ -21,12 +23,28 @@ from fastapi import HTTPException
 
 from .curation import curate, reference_ranges
 from .project_store import connect, file_record, inventory, read_page, status
-from .projects import MAX_FILES, MAX_PROJECT, control_changes, initial_state, stop_changes
+from .projects import (
+    DELETABLE_STATES,
+    MAX_FILES,
+    MAX_PROJECT,
+    control_changes,
+    initial_state,
+    stop_changes,
+)
 from .sources import digest, encode
 
 # Minimum useful headroom for a bounded selection request. The meter also
 # reserves the actual input and output ceiling before each generation.
 OPENAI_MIN_USD = 0.17
+
+
+def uncapped_ai():
+    """Only the server can opt in. Explicit operator allocations stay bounded."""
+    return os.getenv("READILY_AI_UNCAPPED") == "1" and not os.getenv("READILY_METER")
+
+
+def unsettled(project):
+    return bool(project.get("hold") or project.get("usagePending"))
 
 
 def clients():
@@ -45,10 +63,11 @@ def transact(db, function):
     return firestore.transactional(function)(db.transaction())
 
 
-def require(snap):
-    if not snap.exists:
+def require(snap, *, deleting=False):
+    data = snap.to_dict() if snap.exists else None
+    if data is None or (not deleting and data.get("state", {}).get("status") == "deleting"):
         raise HTTPException(404, "Project unavailable.")
-    return snap.to_dict()
+    return data
 
 
 def guard(state, expected):
@@ -187,6 +206,98 @@ class Workspace:
             f.reference.delete()
         ref.delete()
 
+    def delete_project(self, key):
+        """Freeze the project first. Keep its list entry until all cleanup succeeds."""
+        ref = self.ref(key)
+
+        def freeze(tx):
+            project = require(ref.get(transaction=tx), deleting=True)
+            if project["state"]["id"] != key:
+                raise HTTPException(404, "Project unavailable.")
+            if project["state"]["status"] not in DELETABLE_STATES:
+                raise HTTPException(409, "Pause or cancel the analysis before deleting it.")
+            if unsettled(project) and not project.get("executionCompletedAt"):
+                raise HTTPException(409, "The worker is finishing. Try again shortly.")
+            tx.update(ref, {"state.status": "deleting", "state.canResume": False})
+            return project
+
+        project = transact(self.db, freeze)
+        try:
+            self._clear_reuse(key, project)
+            # Never follow an object path supplied by a file or item record.
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                list(pool.map(_delete_object, self.bucket.list_blobs(prefix=key + "/")))
+            with self.cache_lock:
+                self.cache.pop(key, None)
+            self.prior_ranges.cache_clear()
+            self._suggestions.cache_clear()
+            # These are flat subcollections. List references without downloading item bodies.
+            for group in ref.collections():
+                for chunk in batched(group.list_documents(), 350):
+                    batch = self.db.batch()
+                    for row in chunk:
+                        batch.delete(row)
+                    batch.commit()
+            ref.delete()
+        except Exception as exc:
+            raise HTTPException(
+                503, "Cleanup is incomplete. Retry deletion from Projects."
+            ) from exc
+
+    def _clear_reuse(self, key, project):
+        # A newer review may have taken over a fingerprint since this query.
+        for match in self.db.collection("review_inputs").where("project", "==", key).stream():
+
+            def remove(tx):
+                current = match.reference.get(transaction=tx).to_dict() or {}
+                if current.get("project") == key:
+                    tx.delete(match.reference)
+
+            transact(self.db, remove)
+
+        names = project.get("policyCache")
+        state = project["state"]
+        if (
+            names is None
+            and project.get("index")
+            and state.get("checkpoint")
+            and state.get("assisted")
+        ):
+            # Older checkpoints predate explicit cache tracking. Save their keys before
+            # deleting the snapshot so retries do not depend on it.
+            from .reuse import PolicyVectors
+
+            try:
+                with self.index(key, deleting=True) as folder, connect(folder) as db:
+                    keys = db.execute("SELECT vector_keys FROM review_plan").fetchone()[0]
+                    files = db.execute("SELECT id, role, sha FROM files")
+                    names = list(PolicyVectors(self.bucket, files, json.loads(keys or "[]")).groups)
+            except Exception as exc:
+                # A missing or corrupt legacy snapshot cannot identify shared cache
+                # keys. It must not prevent removal of the project's own files.
+                if getattr(exc, "code", None) != 404 and not (
+                    isinstance(exc, HTTPException) and exc.status_code == 409
+                ):
+                    raise
+                names = []
+            self.ref(key).update({"policyCache": names})
+        if not names:
+            return
+        unused = set(names)
+        for other in self.projects.stream():
+            peer = other.to_dict()
+            if other.id != key and peer["state"]["status"] != "deleting":
+                unused.difference_update(peer.get("policyCache", ()))
+        if unused:
+            prefix = "derived/policy-vectors/v1/"
+            objects = (
+                b
+                for b in self.bucket.list_blobs(prefix=prefix)
+                if b.name.removeprefix(prefix) in unused
+            )
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                list(pool.map(_delete_object, objects))
+
     def transition(self, key, expected, target, stage, detail):
         ref = self.ref(key)
 
@@ -217,18 +328,15 @@ class Workspace:
                 return state, False
             resume = changes["status"] == "queued"
             if resume and state.get("assisted"):
-                total = int(float(os.getenv("READILY_AI_TOTAL", "0")) * 1e6)
-                maximum = int(float(os.getenv("READILY_AI_LIMIT", "0")) * 1e6)
                 meter = os.getenv("READILY_METER", "inference")
-                account = self.db.collection("meter").document(meter)
-                used = (account.get(transaction=tx).to_dict() or {}).get("used", 0)
-                minimum = OPENAI_MIN_USD if state.get("openai") else 0.01
-                if (
-                    doc.get("hold")
-                    or doc.get("meter", meter) != meter
-                    or min(total - used, maximum - doc.get("charged", 0)) < minimum * 1e6
-                ):
-                    raise HTTPException(409, "Insufficient remaining AI budget to resume.")
+                if unsettled(doc) or doc.get("meter", meter) != meter:
+                    raise HTTPException(409, "The prior analysis has not settled.")
+                if not uncapped_ai():
+                    account = self.db.collection("meter").document(meter)
+                    used = (account.get(transaction=tx).to_dict() or {}).get("used", 0)
+                    minimum = OPENAI_MIN_USD if state.get("openai") else 0.01
+                    if self._available(doc, used) < minimum * 1e6:
+                        raise HTTPException(409, "Insufficient remaining AI budget to resume.")
             state.update(changes, touched=timestamp())
             tx.update(ref, {"state": state})
             return state, resume
@@ -271,6 +379,12 @@ class Workspace:
             # Missing configuration or a failed meter read must not block opening projects.
             return None
 
+    @staticmethod
+    def _available(project, used):
+        total = int(float(os.getenv("READILY_AI_TOTAL", "0")) * 1e6)
+        maximum = int(float(os.getenv("READILY_AI_LIMIT", "0")) * 1e6)
+        return max(0, min(maximum - project.get("charged", 0), total - used))
+
     def allowance(self, key, spent=None, *, reservation=None):
         """Atomically reserve across jobs. A crashed worker conservatively retains its hold."""
         if spent is not None:
@@ -283,8 +397,7 @@ class Workspace:
         meter = os.getenv("READILY_METER", "inference")
         doc = self.db.collection("meter").document(meter)
         ref = self.ref(key)
-        limit = int(float(os.getenv("READILY_AI_TOTAL", "0")) * 1e6)
-        maximum = int(float(os.getenv("READILY_AI_LIMIT", "0")) * 1e6)
+        uncapped = uncapped_ai()
         execution = os.getenv("CLOUD_RUN_EXECUTION", "")
         if not re.fullmatch(r"[a-z][a-z0-9-]{0,61}[a-z0-9]", execution):
             execution = None
@@ -293,21 +406,24 @@ class Workspace:
             account = doc.get(transaction=tx).to_dict() or {}
             used = account.get("used", 0)
             project = require(ref.get(transaction=tx))
-            if project.get("hold") or project.get("meter", meter) != meter:
+            if unsettled(project) or project.get("meter", meter) != meter:
                 return 0
-            # A pause releases unused funds. Resuming never resets the project cap.
-            amount = max(0, min(maximum - project.get("charged", 0), limit - used))
-            if amount:
+            # Uncapped runs still settle actual usage once, without a dollar hold.
+            amount = 0 if uncapped else self._available(project, used)
+            if amount or uncapped:
                 tx.update(
                     ref,
                     dict(
                         hold=amount,
+                        usagePending=uncapped,
                         meter=meter,
                         reservation=reservation,
                         execution=execution,
                         heldAt=timestamp(),
                     ),
                 )
+                if uncapped:
+                    return None
                 tx.set(doc, {"used": used + amount})
             return amount / 1e6
 
@@ -333,20 +449,27 @@ class Workspace:
         def settle(tx):
             project = require(ref.get(transaction=tx))
             hold = project.get("hold", 0)
-            if not hold or "reservation" not in project or project["reservation"] != reservation:
+            if (
+                not unsettled(project)
+                or "reservation" not in project
+                or project["reservation"] != reservation
+            ):
                 return False
             doc = self.db.collection("meter").document(project.get("meter", "inference"))
-            used = require(doc.get(transaction=tx))["used"]
-            if type(used) is not int or type(hold) is not int or not 0 < hold <= used:
+            used = (doc.get(transaction=tx).to_dict() or {}).get("used", 0)
+            if type(used) is not int or type(hold) is not int or not 0 <= hold <= used:
                 raise ValueError("Inconsistent reservation meter")
             changes = dict(
-                hold=0, charged=project.get("charged", 0) + charged, settledAt=timestamp()
+                hold=0,
+                usagePending=False,
+                charged=project.get("charged", 0) + charged,
+                settledAt=timestamp(),
             )
             if completed is not None:
                 if (
                     project.get("execution") != execution
                     or completed < datetime.fromisoformat(project["heldAt"])
-                    or charged > hold
+                    or (not project.get("usagePending") and charged > hold)
                 ):
                     raise ValueError("Execution or spend does not match this reservation")
                 changes.update(reconciled=True, executionCompletedAt=completed.isoformat())
@@ -434,6 +557,7 @@ class Workspace:
             self._validate_choices(key, state, kind, number, json.loads(raw)["selected"])
 
         def write(tx):
+            require(ref.get(transaction=tx))
             old = dst.get(transaction=tx).to_dict() or {}
             if revision != old.get("revision", 0):
                 raise HTTPException(409, "This draft has changed in another session.")
@@ -452,7 +576,9 @@ class Workspace:
     def trace(self, key, kind, number):
         if kind not in ("form", "guide") or number < 1 or number > 10_000_000:
             raise HTTPException(404, "Trace unavailable.")
-        record = self.ref(key).collection("traces").document(f"{kind}-{number}").get()
+        ref = self.ref(key)
+        require(ref.get())
+        record = ref.collection("traces").document(f"{kind}-{number}").get()
         return json.loads(zlib.decompress(require(record)["data"]))
 
     def promote(self, key, block, text):
@@ -579,9 +705,9 @@ class Workspace:
         return result
 
     @contextmanager
-    def index(self, key):
+    def index(self, key, *, deleting=False):
         # A bounded, disposable cache. Only completed, checksum-verified snapshots are opened.
-        project = require(self.ref(key).get())
+        project = require(self.ref(key).get(), deleting=deleting)
         if "index" not in project:
             raise HTTPException(409, "The policy index is still being prepared.")
         with self.cache_lock:
@@ -620,6 +746,14 @@ class Workspace:
         return self.bucket.blob(file["blob"]).download_as_bytes()
 
 
+def _delete_object(blob):
+    try:
+        blob.delete(if_generation_match=blob.generation)
+    except Exception as exc:
+        if getattr(exc, "code", None) != 404:
+            raise
+
+
 class Publisher:
     """A single job owns the project until success or failure. Each result commits with its cursor."""
 
@@ -656,8 +790,9 @@ class Publisher:
                 result[name] = totals
         for name in ("estimatedUSD", "vectorCacheHits"):
             result[name] = self.previous.get(name, 0) + current.get(name, 0)
-        result["limitUSD"] = self.previous["limitUSD"]
-        result["capped"] = self.previous.get("capped", False) or current.get("capped", False)
+        if current.get("limitUSD") is not None:
+            result["limitUSD"] = self.previous["limitUSD"]
+            result["capped"] = self.previous.get("capped", False) or current.get("capped", False)
         return result
 
     def publish(self, state, *, documents=(), index=None):

@@ -113,9 +113,9 @@ class SDKMeter:
             # Count explicitly for larger turns or when the estimate could stop
             # an otherwise affordable review near the end of the job.
             bound = len(request.content) + 4096
-            if (
-                bound > INPUT_LIMIT
-                or bound * _WRITE_RATE + _OUTPUT_COST > self.budget.limit - self.budget.spent
+            if bound > INPUT_LIMIT or (
+                self.budget.limit is not None
+                and bound * _WRITE_RATE + _OUTPUT_COST > self.budget.limit - self.budget.spent
             ):
                 self.budget.preflight(_WRITE_RATE + _OUTPUT_COST)
                 bound = await _count(request, body)
