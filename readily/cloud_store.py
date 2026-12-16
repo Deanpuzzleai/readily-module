@@ -193,20 +193,11 @@ class Workspace:
         return {"id": doc}
 
     def discard(self, key):
-        ref = self.ref(key)
+        # A failed cleanup must be visible and retryable from Projects, even when
+        # the browser cancelled during a large upload.
+        self.delete_project(key, draft_only=True)
 
-        def cancel(tx):
-            guard(require(ref.get(transaction=tx))["state"], "uploading")
-            tx.update(ref, {"state.status": "discarded"})
-
-        transact(self.db, cancel)
-        for obj in self.bucket.list_blobs(prefix=key + "/"):
-            obj.delete(if_generation_match=obj.generation)
-        for f in ref.collection("files").stream():
-            f.reference.delete()
-        ref.delete()
-
-    def delete_project(self, key):
+    def delete_project(self, key, *, draft_only=False):
         """Freeze the project first. Keep its list entry until all cleanup succeeds."""
         ref = self.ref(key)
 
@@ -214,16 +205,19 @@ class Workspace:
             project = require(ref.get(transaction=tx), deleting=True)
             if project["state"]["id"] != key:
                 raise HTTPException(404, "Project unavailable.")
-            if project["state"]["status"] not in DELETABLE_STATES:
+            if draft_only:
+                guard(project["state"], "uploading")
+            elif project["state"]["status"] not in DELETABLE_STATES:
                 raise HTTPException(409, "Pause or cancel the analysis before deleting it.")
-            if unsettled(project) and not project.get("executionCompletedAt"):
+            if unsettled(project):
                 raise HTTPException(409, "The worker is finishing. Try again shortly.")
             tx.update(ref, {"state.status": "deleting", "state.canResume": False})
             return project
 
         project = transact(self.db, freeze)
         try:
-            self._clear_reuse(key, project)
+            if not draft_only:
+                self._clear_reuse(key, project)
             # Never follow an object path supplied by a file or item record.
             with ThreadPoolExecutor(max_workers=8) as pool:
                 list(pool.map(_delete_object, self.bucket.list_blobs(prefix=key + "/")))
@@ -473,12 +467,17 @@ class Workspace:
                 ):
                     raise ValueError("Execution or spend does not match this reservation")
                 changes.update(reconciled=True, executionCompletedAt=completed.isoformat())
-                if project["state"]["status"] == "processing":
+                state = project["state"]
+                if state["status"] == "processing":
                     changes["state.status"] = "failed"
                     changes["state.stage"] = "Review stopped"
                     changes["state.error"] = (
                         "The worker stopped. Your completed items are available."
                     )
+                elif state["status"] in {"pausing", "cancelling"}:
+                    # The confirmed terminal job can no longer acknowledge the stop.
+                    state["checkpoint"] = bool(project.get("index") and state.get("checkpoint"))
+                    changes["state"] = dict(state, **stop_changes(state), touched=timestamp())
             tx.update(ref, changes)
             tx.set(doc, {"used": used - hold + charged})
             return True
@@ -495,15 +494,23 @@ class Workspace:
             "drafts": {s.id: s.to_dict() for s in ref.collection("drafts").stream()},
         }
 
-    def _item(self, record):
-        data = record.get("data") or self.bucket.blob(record["object"]).download_as_bytes()
+    def project_blob(self, key, kind, name):
+        if not isinstance(name, str) or not name.startswith(f"{key}/{kind}/"):
+            raise HTTPException(409, "The stored file does not belong to this project.")
+        return self.bucket.blob(name)
+
+    def _item(self, key, record):
+        data = (
+            record.get("data")
+            or self.project_blob(key, "items", record.get("object")).download_as_bytes()
+        )
         return json.loads(zlib.decompress(data))
 
     @lru_cache(maxsize=256)
     def _suggestions(self, key, seq):
         # Published items are immutable. Cache only their identifiers, scoped to this project.
         record = require(self.ref(key).collection("items").document(f"{seq:08}").get())
-        item = self._item(record)
+        item = self._item(key, record)
         return record["kind"], item["number"], frozenset(e["id"] for e in item["evidence"])
 
     def _validate_choices(self, key, state, kind, number, choices):
@@ -689,7 +696,7 @@ class Workspace:
             for snap in rows:
                 record = require(snap)
                 group = "forms" if record["kind"] == "forms" else "guideReviews"
-                item = self._item(record)
+                item = self._item(key, record)
                 if state.get("previewVersion", 1) < 2:
                     item = curate(item, self.prior_ranges(key))
                 result[group].append(item)
@@ -743,7 +750,7 @@ class Workspace:
 
     def pdf(self, key, doc):
         file = require(self.ref(key).collection("files").document(doc).get())
-        return self.bucket.blob(file["blob"]).download_as_bytes()
+        return self.project_blob(key, "pdf", file.get("blob")).download_as_bytes()
 
 
 def _delete_object(blob):

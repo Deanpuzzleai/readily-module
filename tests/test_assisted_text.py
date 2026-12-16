@@ -271,6 +271,21 @@ def test_collective_word_coverage_cannot_override_negation_or_alternatives(
     assert ledger[0]["numbers"] == [1] and notices
 
 
+@pytest.mark.parametrize("role", ["form", "guide"])
+def test_split_cannot_drop_repeated_words_from_a_second_clause(role):
+    text = "Staff must not export files while vendors must not print records"
+    pages = [f"1. {text}?" if role == "form" else text + "."]
+    original, _ = extract(role, pages)
+    items, _, notices = apply(
+        role,
+        pages,
+        row(1, "Staff must not export files"),
+        row(1, "while vendors must", "print records"),
+    )
+    assert [i["checks"] for i in items] == [i["checks"] for i in original]
+    assert len(items) == 1 and notices
+
+
 def test_preserves_a_valid_split_when_both_actions_retain_the_prohibition():
     source = "Staff must not export files and print records."
     first = "Staff must not export files"

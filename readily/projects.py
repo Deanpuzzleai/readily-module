@@ -241,7 +241,7 @@ def pdf_response(db, doc, read_bytes, *, library=False):
     )
 
 
-def run_worker(folder, source_root):
+def run_worker(folder):
     # A queued project can be cancelled and deleted before the executor wakes.
     if not (folder / "project.sqlite").is_file():
         return
@@ -252,7 +252,6 @@ def run_worker(folder, source_root):
             "-m",
             "readily.project_worker",
             str(folder),
-            str(source_root),
         ]
         result = subprocess.run(args, stdin=subprocess.DEVNULL, timeout=4 * 60 * 60)
         if result.returncode == 0:
@@ -266,7 +265,7 @@ def run_worker(folder, source_root):
         return
 
 
-def router(root: Path, source_root: Path, *, launch=None):
+def router(root: Path, *, launch=None):
     root = root.resolve()
     root.mkdir(parents=True, exist_ok=True)
     api = APIRouter(prefix="/api/projects", dependencies=[Depends(check_origin)])
@@ -305,7 +304,7 @@ def router(root: Path, source_root: Path, *, launch=None):
         if launch is not None:
             launch(folder)
         else:
-            queue.submit(run_worker, folder, source_root.resolve())
+            queue.submit(run_worker, folder)
 
     def projects():
         for entry in root.glob("*/project.sqlite"):

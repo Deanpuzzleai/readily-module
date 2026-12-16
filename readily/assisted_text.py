@@ -1,7 +1,7 @@
 """Optional structured extraction. Only local code turns source IDs into citations."""
 
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 from .privacy import mask_credentials
 from .project_text import (
@@ -150,7 +150,11 @@ def _replay(plan, targets, adjacent, texts):
 
 
 def _terms(text):
-    return set(re.findall(r"\w+", text.casefold())) - {"and"}
+    # Allow a shared lead-in to repeat, but never let a word on one clause
+    # account for an omitted occurrence in another (e.g. a second negation).
+    words = Counter(re.findall(r"\w+", text.casefold()))
+    del words["and"]
+    return words
 
 
 def _keeps_scope(source, phrases):

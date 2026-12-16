@@ -18,7 +18,7 @@ BASE = "/api/projects"
 async def project(tmp_path):
     app = FastAPI()
     root = tmp_path / "projects"
-    app.include_router(projects.router(root, tmp_path, launch=lambda folder: None))
+    app.include_router(projects.router(root, launch=lambda folder: None))
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://local"
     ) as client:

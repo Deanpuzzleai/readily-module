@@ -222,21 +222,27 @@ class VertexReview:
         for attempt in range(MAX_RETRIES + 1):
             self._wait(endpoint)
             reservation = self.budget.hold(task, reserved)
-            actual, failed = reserved, True
+            actual, failed = 0, True
             cached = 0
             measured = None
             category = "transport"
             try:
+                token = self.token()
+                # Keep the hold on ambiguous failures only after dispatch.
+                actual = reserved
                 response = self.client.post(
                     self.base + endpoint,
                     content=raw.encode(),
                     headers={
                         "Content-Type": "application/json",
-                        "Authorization": "Bearer " + self.token(),
+                        "Authorization": "Bearer " + token,
                     },
+                    follow_redirects=False,
                 )
                 category = f"http_{response.status_code}"
                 if response.status_code in RETRYABLE_STATUS:
+                    if response.status_code == 429:
+                        actual = 0
                     self._defer(endpoint, attempt, response.headers.get("Retry-After"))
                     if attempt < MAX_RETRIES:
                         continue
@@ -275,10 +281,11 @@ class VertexReview:
                 failed = False
                 return data
             except CONNECTION_FAILURES:
+                actual = 0
                 if attempt == MAX_RETRIES:
                     raise RuntimeError("Vertex connection failed") from None
                 self._defer(endpoint, attempt)
-            except (httpx.HTTPError, KeyError, TypeError, ValueError):
+            except (httpx.HTTPError, KeyError, TypeError, ValueError, RecursionError):
                 raise RuntimeError("Vertex unavailable or invalid usage") from None
             finally:
                 self.budget.settle(

@@ -142,6 +142,51 @@ test('OpenAI requires separate opt-in per assisted project and flags only go to 
 const duplicate = {id:'f'.repeat(32),name:'Previous review'}
 const duplicateFiles = {...emptyFiles,policy:[policy],guide:[guide]}
 
+test('cancelling during creation still collects and discards the draft ID',async t=>{
+  const ctrl=new AbortController()
+  const calls:string[]=[]
+  t.mock.method(globalThis,'fetch',async (url:string,init:RequestInit)=>{
+    calls.push(init.method+' '+url)
+    if (init.method==='POST') ctrl.abort()
+    init.signal?.throwIfAborted()
+    return Response.json({id:'draft',cloud:true})
+  })
+  await assert.rejects(uploadProject('Test',duplicateFiles,ctrl.signal,()=>{}),/Upload canceled/)
+  assert.deepEqual(calls,['POST /api/projects','DELETE /api/projects/draft'])
+})
+
+test('failed upload cleanup directs the reviewer to pending deletions', async t=>{
+  t.mock.method(globalThis,'fetch',async (_:string,init:RequestInit)=>{
+    if (init.method==='DELETE') return new Response(null,{status:503})
+    if (init.method==='PUT') return Response.json({detail:'Invalid PDF.'},{status:400})
+    return Response.json({id:'draft',cloud:true})
+  })
+  await assert.rejects(uploadProject('Test',duplicateFiles,new AbortController().signal,()=>{}),
+    /Invalid PDF.*Check Projects for a pending deletion/)
+})
+
+test('interrupted starts reconcile the same project once and never retry a billable job', async t=>{
+  const calls:string[]=[]
+  let project={id:'draft',status:'processing'}
+  t.mock.method(globalThis,'fetch',async (url:string,init:RequestInit)=>{
+    calls.push(init.method+' '+url)
+    if (url.endsWith('/start')) throw new TypeError('connection dropped')
+    if (init.method==='GET') return Response.json({project})
+    return Response.json({id:'draft',cloud:true})
+  })
+  const submit=()=>uploadProject('Test',duplicateFiles,new AbortController().signal,()=>{},true,true)
+  assert.equal(await submit(),'draft')
+  assert.deepEqual(calls.slice(3),['POST /api/projects/draft/start','GET /api/projects/draft'])
+  calls.length=0
+  project={id:'wrong',status:'uploading'}
+  await assert.rejects(submit(),/Check Projects/)
+  assert.deepEqual(calls.slice(3),['POST /api/projects/draft/start','GET /api/projects/draft'])
+  calls.length=0
+  project={id:'draft',status:'uploading'}
+  await assert.rejects(submit(),/did not start/)
+  assert.deepEqual(calls.slice(3),['POST /api/projects/draft/start','GET /api/projects/draft','DELETE /api/projects/draft'])
+})
+
 test('duplicate review waits for a choice and discards only the new upload on reuse, cancel or navigation',async t=>{
   const calls:string[]=[]
   t.mock.method(globalThis,'fetch',async (url:string,init:RequestInit)=>{

@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def application(root: Path, dist: Path) -> FastAPI:
-    app = workspace(router(root, ROOT / "artifacts"), dist)
+    app = workspace(router(root), dist)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
     return app
 

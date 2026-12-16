@@ -34,10 +34,7 @@ def _manifest(files, state):
     rows = sorted((f["role"], f["name"], f["sha"]) for f in files)
     variant = None
     if state.get("openai"):
-        variant = (
-            os.getenv("READILY_PARALLEL_TOOLS", "1") == "1",
-            os.getenv("READILY_MICROBATCH") == "1",
-        )
+        variant = os.getenv("READILY_PARALLEL_TOOLS", "1") == "1"
     return fingerprint(runtime_version(), variant, rows)
 
 

@@ -1,4 +1,4 @@
-import type { Role } from './projects'
+import { statusLabels, type Role } from './projects.ts'
 import { projectFetch } from './session.ts'
 
 export type Documents = Record<Role, File[]>
@@ -83,7 +83,7 @@ export function sizeLabel(bytes: number) {
 }
 
 async function request(path: string, init: RequestInit) {
-  return checked(await projectFetch('/api/projects' + path, init))
+  return checked(await projectFetch('/api/projects' + path, init, init.method==='DELETE' ? 120000 : 60000))
 }
 
 async function checked(response:Response) {
@@ -100,9 +100,24 @@ export type DuplicatePrompt = {
 }
 type ShowDuplicate = (prompt:DuplicatePrompt|undefined)=>void
 
+// A lost start response may hide a running, billable job. Read its state once
+// before suggesting a retry. The discard endpoint only accepts unsubmitted drafts.
+async function recoverStart(id:string, path:string) {
+  const state = await request(path,{method:'GET',cache:'no-store'})
+    .then(res=>res.json()).catch(()=>null)
+  const project = state?.project
+  if (project?.id===id && Object.hasOwn(statusLabels,project.status) && project.status!=='deleting') {
+    if (project.status!=='uploading') return id
+    if (await request(path,{method:'DELETE',keepalive:true}).catch(()=>null))
+      throw Error('The review did not start. Your files are still selected. Try again.')
+  }
+  throw Error('Could not confirm whether the review started. Check Projects before trying again.')
+}
+
 // Keep the uploaded draft until the analyst chooses. A retry uses the same ID and files.
 async function startProject(id:string, path:string, signal:AbortSignal, show?:ShowDuplicate) {
-  const response = await projectFetch('/api/projects'+path+'/start',{method:'POST'})
+  const response = await projectFetch('/api/projects'+path+'/start',{method:'POST'},60000).catch(()=>null)
+  if (!response || response.status>=500 || response.status===408) return recoverStart(id,path)
   if (response.status!==409) {
     await checked(response)
     return id
@@ -165,8 +180,11 @@ export async function uploadProject(name: string, docs: Documents, signal: Abort
   progress: (sent: number) => void, assisted = false, openai = false, showDuplicate?:ShowDuplicate) {
   const jobs = roles.flatMap(role => docs[role].map(file => ({role,file})))
   const query = assisted ? '?assisted=true' + (openai ? '&openai=true' : '') : ''
+  // After creation is dispatched, wait for the draft ID even on cancellation
+  // so the cleanup below can remove it without uploading any files.
+  signal.throwIfAborted()
   const created = await request(query, {method:'POST', headers:{'Content-Type':'application/json'},
-    signal, body:JSON.stringify({name:name.trim()})})
+    body:JSON.stringify({name:name.trim()})})
   const {id,cloud} = await created.json()
   const path = '/' + encodeURIComponent(id)
   let next = 0, sent = 0, failure = ''
@@ -184,8 +202,9 @@ export async function uploadProject(name: string, docs: Documents, signal: Abort
   // Drain outstanding writes before deleting this draft. Never delete a submitted project.
   await Promise.all(Array.from({length:Math.min(4,jobs.length)},worker))
   if (signal.aborted || failure) {
-    await request(path, {method:'DELETE',keepalive:true}).catch(() => {})
-    throw Error(signal.aborted ? 'Upload canceled. Your selections are still here.' : failure)
+    const removed = await request(path, {method:'DELETE',keepalive:true}).catch(()=>null)
+    const message = signal.aborted ? 'Upload canceled. Your selections are still here.' : failure
+    throw Error(message + (removed ? '' : ' Cleanup could not be confirmed. Check Projects for a pending deletion.'))
   }
   return startProject(id,path,signal,showDuplicate)
 }

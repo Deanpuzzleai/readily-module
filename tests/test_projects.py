@@ -18,7 +18,7 @@ async def api(tmp_path):
     submitted = []
     root = tmp_path / "projects"
     app = FastAPI()
-    app.include_router(projects.router(root, tmp_path, launch=submitted.append))
+    app.include_router(projects.router(root, launch=submitted.append))
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://local"
     ) as client:
@@ -248,7 +248,7 @@ async def test_restart_distinguishes_running_projects_from_interrupted_jobs(api)
         progress(db, status="processing")
     with worker_lock(folder) as held:
         assert held
-        projects.router(root, root.parent, launch=lambda p: None)
+        projects.router(root, launch=lambda p: None)
         assert (await client.get(url)).json()["project"]["status"] == "processing"
-    projects.router(root, root.parent, launch=lambda p: None)
+    projects.router(root, launch=lambda p: None)
     assert (await client.get(url)).json()["project"]["status"] == "failed"

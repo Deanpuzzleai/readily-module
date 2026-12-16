@@ -42,9 +42,7 @@ def pdf(*pages):
 @pytest.fixture
 async def client(tmp_path):
     app = FastAPI()
-    app.include_router(
-        router(tmp_path / "projects", tmp_path, launch=lambda path: run(path, tmp_path))
-    )
+    app.include_router(router(tmp_path / "projects", launch=run))
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://localhost"
     ) as api:

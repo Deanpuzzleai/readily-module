@@ -55,7 +55,6 @@ def test_openai_job_can_run_twelve_readers_and_publish_in_order(index, monkeypat
     from readily.request_cache import CachedReview
 
     monkeypatch.setenv("READILY_REVIEW_WORKERS", "12")
-    monkeypatch.delenv("READILY_MICROBATCH", raising=False)
     review = CachedReview(OpenAIReview(Mock(), "test-key", client=Mock()))
     ready = Barrier(12, timeout=5)
 
@@ -143,26 +142,6 @@ def test_query_waves_preserve_rank_order_and_isolate_one_failure(index):
         ]
         trace.pop("elapsedMs")
     assert result == serial
-
-
-def test_only_adjacent_duties_in_the_same_source_section_can_share_a_reader():
-    from readily.assisted import _groups
-
-    def guide(key, section, page):
-        return "guides", dict(
-            section=section, checks=[dict(id=key)], source=[dict(document="guide", page=page)]
-        )
-
-    tasks = [
-        guide("a", "one", 1),
-        ("forms", ITEM),
-        guide("b", "one", 1),
-        guide("c", "two", 1),
-        guide("d", "two", 2),
-        guide("e", "three", 2),
-    ]
-    assert [[i for i, row in g] for g in _groups(tasks, True)] == [[1], [0, 2], [3], [4], [5]]
-    assert all(len(g) == 1 for g in _groups(tasks, False))
 
 
 def test_sibling_passages_survive_while_contained_crops_share_one_citation():

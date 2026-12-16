@@ -8,6 +8,7 @@ from itertools import zip_longest
 from pathlib import Path
 
 from .curation import curate, reference_ranges, sections
+from .embeddings import FORMAT as EMBEDDING_FORMAT
 from .policies import parse_policy
 from .privacy import mask_credentials, restricted_originals
 from .project_index import Search, chunks
@@ -463,6 +464,7 @@ def _build(folder, db, warnings, publish, ai, control):
             update(
                 db,
                 mode="AI-assisted review",
+                embeddingFormat=EMBEDDING_FORMAT,
                 vectorCount=len(inputs) - vectors.missing,
                 reusedPolicyVectors=vectors.reused,
                 missingPolicyVectors=vectors.missing,
@@ -489,7 +491,20 @@ def _restore(db, state, ai):
     if ai is not None and plan["vector_keys"] is not None:
         from .assisted import Vectors
 
-        vectors = Vectors.restore(db, json.loads(plan["vector_keys"]), ai)
+        # Snapshots created before format tracking all used the original US model.
+        saved = state.get("embeddingFormat", "vertex/us/gemini-embedding-2/768/v1")
+        if saved != EMBEDDING_FORMAT:
+            raise InputError(
+                "The saved search index is incompatible. Completed items are preserved."
+            )
+        try:
+            vectors = Vectors.restore(
+                db, json.loads(plan["vector_keys"]), ai, expected_count=state.get("vectorCount")
+            )
+        except (TypeError, ValueError):
+            raise InputError(
+                "The saved search index is invalid. Completed items are preserved."
+            ) from None
     return forms, guides, vectors
 
 
@@ -509,7 +524,7 @@ def _complete(db, control, warnings, **extra):
         )
 
 
-def process(folder, root, db, *, publish=None, ai=None, control=None):
+def process(folder, db, *, publish=None, ai=None, control=None):
     with db:
         db.execute("BEGIN IMMEDIATE")
         state = status(db)
@@ -619,14 +634,14 @@ def process(folder, root, db, *, publish=None, ai=None, control=None):
     _complete(db, control, warnings, mode=state["mode"])
 
 
-def run(folder, root):
+def run(folder):
     from .projects import local_control, stopped
 
     with worker_lock(folder) as acquired, connect(folder) as db:
         if not acquired:
             return
         try:
-            process(folder, root, db, control=lambda: local_control(db, InterruptedReview))
+            process(folder, db, control=lambda: local_control(db, InterruptedReview))
         except InterruptedReview:
             db.rollback()
             stopped(db)
@@ -643,4 +658,4 @@ def run(folder, root):
 
 
 if __name__ == "__main__":
-    run(Path(sys.argv[1]), Path(sys.argv[2]))
+    run(Path(sys.argv[1]))

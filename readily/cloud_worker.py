@@ -46,9 +46,9 @@ def _open_inputs(publisher, files, state, db):
     for index, file in enumerate(files):
         publisher.check()
         data = file.to_dict()
-        publisher.workspace.bucket.blob(data["blob"]).download_to_filename(
-            str(publisher.folder / (file.id + ".pdf"))
-        )
+        publisher.workspace.project_blob(
+            publisher.key, "pdf", data.get("blob")
+        ).download_to_filename(str(publisher.folder / (file.id + ".pdf")))
         db.execute(
             "INSERT INTO files(id,role,name,sha,size,uploaded_at) VALUES(?,?,?,?,?,?)",
             (file.id, data["role"], data["name"], data["sha"], data["size"], upload_time(file)),
@@ -57,7 +57,7 @@ def _open_inputs(publisher, files, state, db):
     db.commit()
 
 
-def run(workspace, key, root):
+def run(workspace, key):
     try:
         state, claimed = workspace.transition(
             key, "queued", "processing", "Reading PDFs", "Fetching PDFs."
@@ -109,7 +109,7 @@ def run(workspace, key, root):
                     db.commit()
                 else:
                     _open_inputs(publisher, files, state, db)
-                process(folder, root, db, publish=publisher, ai=ai, control=publisher.check)
+                process(folder, db, publish=publisher, ai=ai, control=publisher.check)
                 completed = publisher.publish(status(db))
                 remember_completed(workspace, files, completed)
     except InterruptedReview:
@@ -148,4 +148,4 @@ def interrupted(*_):
 
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, interrupted)
-    run(clients(), os.environ["READILY_PROJECT_ID"], Path("runtime"))
+    run(clients(), os.environ["READILY_PROJECT_ID"])

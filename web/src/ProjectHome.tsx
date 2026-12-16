@@ -103,8 +103,10 @@ type HomeProps = Listing & {onDeleted:(id:string)=>void}
 function ProjectLinks({projects, shared, cloud, busy, onDeleted}:HomeProps & {busy:boolean}) {
   const [expanded, show] = useState(false)
   const [selected, select] = useState<Project>()
+  // Keep live controls and unfinished deletions reachable before any items are ready.
+  const priority = (p:Project)=>Number(isRunning(p.status) || p.status==='deleting')
   const available = projects.filter(p=>p.status!=='uploading').sort((a,b)=>
-    Number(b.forms+b.guides>0)-Number(a.forms+a.guides>0) || b.created.localeCompare(a.created))
+    priority(b)-priority(a) || b.created.localeCompare(a.created))
   if (!available.length) return null
   return <section className="ph-recent" aria-label="Projects" inert={busy}>
     <div className="row">
@@ -172,6 +174,7 @@ export function ProjectHome(listing:HomeProps) {
   const [docs, setDocs] = useState(emptyFiles)
   const [pending, setPending] = useState(0)
   const [sent, setSent] = useState<number|null>(null)
+  const [cancelling, setCancelling] = useState(false)
   const [duplicate, setDuplicate] = useState<DuplicatePrompt>()
   const [error, setError] = useState('')
   const controller = useRef<AbortController|null>(null)
@@ -210,6 +213,7 @@ export function ProjectHome(listing:HomeProps) {
       setError(err instanceof Error ? err.message : 'Could not upload. Please try again.')
     } finally {
       setSent(null)
+      setCancelling(false)
       controller.current = null
     }
   }
@@ -261,7 +265,7 @@ export function ProjectHome(listing:HomeProps) {
               {r.text}<b>{r.n || ''}</b>
             </li>)}</ul>
             {busy ? <div className="ph-transfer" role="status">
-              <span>{sent===count?'Checking project…':`Uploading ${sent} of ${count} PDFs`}</span>
+              <span>{cancelling?'Removing uploaded files…':sent===count?'Checking project…':`Uploading ${sent} of ${count} PDFs`}</span>
               <progress value={sent} max={count} aria-label="PDFs uploaded"/>
             </div> : <p>{pending ? 'Checking your files…' :
               count ? count + (count===1?' PDF':' PDFs') + ' · ' + sizeLabel(bytes) : `Text-based PDFs · Up to ${maxMiB} MiB each`}</p>}
@@ -296,9 +300,12 @@ export function ProjectHome(listing:HomeProps) {
             </div>}
             {(error || limit) && <div role="alert" className="ph-warning">{limit || error}</div>}
             <button type="submit" className="primary" disabled={!ready||busy}>
-              {busy ? <><LoaderCircle size={17} className="ph-spin"/>Preparing project</> : <>Start review<ArrowRight size={17}/></>}
+              {busy ? <><LoaderCircle size={17} className="ph-spin"/>{cancelling?'Cancelling upload':'Preparing project'}</> : <>Start review<ArrowRight size={17}/></>}
             </button>
-            {busy && sent<count && <button type="button" className="subtle" onClick={()=>controller.current?.abort()}>Cancel upload</button>}
+            {busy && sent<count && !cancelling && <button type="button" className="subtle" onClick={()=>{
+              setCancelling(true)
+              controller.current?.abort()
+            }}>Cancel upload</button>}
             <p className="ph-help">{!shared && (cloud
               ? 'Files and drafts are saved in Google Cloud. '
               : 'PDFs are searched locally. ')}Review results as they arrive.</p>

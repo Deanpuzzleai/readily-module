@@ -1,6 +1,6 @@
 # <img src="web/public/readily.png" alt="Readily" width="200">
 
-[Open the workspace](https://readily-shared-vrahwkoevq-uc.a.run.app/) · [Open the Medi-Cal review](https://readily-shared-vrahwkoevq-uc.a.run.app/#project/0091699c9c96475d8ded9796a7e3be53/form/1)
+[Open the shared workspace](https://readily-shared-vrahwkoevq-uc.a.run.app/)
 
 Readily helps a compliance analyst find and verify policy language. It links each excerpt to the original PDF, surfaces possible exceptions and leaves every decision to the reviewer.
 
@@ -8,20 +8,21 @@ The demo uses a shared password. Anyone with access can see files and edit draft
 
 ## Review a project
 
-Choose individual PDFs or a folder of searchable policies, including subfolders. Add at least one regulatory document. Each project has its own search index. Open items as they become available.
+1. Create a project. Add individual policy PDFs or a folder with subfolders. Use PDFs with searchable text.
+2. Add a questionnaire and its APL, a policy guide, or both. Each project searches its own policies.
+3. Choose text search or AI-assisted review. With AI enabled, select **Use OpenAI for this project** to use the Sol and Astra workflow. Select **Start review**.
+4. Open the first item as soon as it appears. Select an excerpt to check its context, including exceptions, on the original page. Save the evidence you want to cite and record your own decision.
 
 | Workflow | Input | Reviewer action | Output |
 | --- | --- | --- | --- |
 | Form review | Submission Review Form and any referenced All Plan Letter (APL) | Compare passages, open the source page, select citations and record a response | CSV response draft |
 | Policy review | Policy guide or standalone APL | Review proposed obligations, check source coverage and identify policies to update or write | CSV action list |
 
-In the Medi-Cal review, open **Files** to see the 373 policies, questionnaire, APL and ECM guide. The list includes upload times, sizes, page counts and original filenames. All 373 policies were parsed. The automated search covers 251 policies and labels 122 with explicit out-of-scope program markings. For a document with a sensitive link, the reader shows redacted text.
-
-The linked review is a partial run with 22 form questions and 22 guide obligations available. Its cancelled status reflects an intentional stop.
+Open **Files** to check original filenames, upload times, sizes, page counts and policy scope. Search excludes policies marked exclusively for a different program. The reader shows redacted text when a document contains a sensitive link.
 
 Open **Form review** to compare a question with the cited wording. Switch to **Obligations** to review individual duties. Use **Inspect source coverage** to check for omissions. Only selected citations enter the draft.
 
-### Control an analysis
+### Pause, cancel or delete
 
 Use **Pause** to stop scheduling work. Requests already sent can finish and incur charges. **Resume** continues after the last published item using the saved extraction and index. If you pause during preparation, that stage starts again using the uploaded files. **Cancel** ends the analysis permanently. Completed results and drafts remain available for review and partial export. In a shared workspace, these actions affect everyone.
 
@@ -39,9 +40,10 @@ flowchart TD
     C -->|Pages and index| E
     C --> F[Form questions]
     C --> G[Guide obligations]
-    F --> H[Project search and reranking]
+    F --> H[Project keyword and vector search]
     G --> H
-    H --> I[Select evidence and compare exceptions]
+    H --> K[Google Ranking API]
+    K --> I[Select evidence and compare exceptions]
     I --> J[Verify quotes against source pages]
     J -->|Review items| D
 ```
@@ -54,7 +56,21 @@ The worker embeds independent search phrases in parallel, then combines rankings
 
 Astra starts with up to six full passages and short previews of the remaining shortlist. It can open up to six previews together, search for missing material or read adjacent text. Up to three independent calls can run together. The agent keeps prior observations and stable tool definitions for prompt caching. The worker enforces the call limit and reconstructs citations from the original page. A preview alone cannot support a citation. If AI evidence selection fails, Readily flags the item for manual review. Reviewers can also choose text search when creating a project.
 
-## Retrieval evaluation
+## Evaluation
+
+The tests below measure different parts of the workflow. Only a reviewer can determine whether the policies meet a requirement. Exact citations measure whether the quoted text appears at the stated location.
+
+### Deployed workflow check
+
+| Check | Result |
+| --- | --- |
+| Private Cloud Run project | 15 fictional PDFs, including a form, a guide, an APL and 12 policies |
+| Published items | 2 form questions, 2 guide duties and 1 APL duty |
+| Source verification | All 5 regulatory quotes and 6 policy excerpts matched the original page text at their recorded offsets. |
+| Exception | The reader linked a five-day exception on page 3 to a two-day rule on page 1. |
+| Execution | 17 ranking requests, no fallback on any of the 5 items, $0.21 estimated model and ranking cost |
+
+### Retrieval and ranking
 
 | Test | Method and limits |
 | --- | --- |
@@ -74,32 +90,12 @@ Astra starts with up to six full passages and short previews of the remaining sh
 | Local CPU cross-encoder | 24.14 s | 68/68 | 11 / 5 / 4 |
 | Hybrid alone | 0 s | 61/61 | 6 / 8 / 6 |
 
-## Progressive reading evaluation
-
-| Comparison | Method |
-| --- | --- |
-| Evidence | Two questions and eight guide duties with frozen retrieval rankings. Tool results were restricted to previously shared excerpts for each item. Four local workers used the live Astra API. |
-| Quality | Two independent AI reviewers ranked anonymized evidence for coverage, attribution, relevance and exceptions. Each comparison used one run per item. No expert labels were available. |
-| Cost | Estimated Astra investigation charges only. The stable-tools comparison reuses unchanged requests and substitutes matched final calls on the five tasks that exhausted their tool allowance. |
-
-| Initial reading strategy | Total input tokens | Model calls | Verified quotes | Concerns | Cost |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Up to 32 full passages | 216,769 | 25 | 59 | 4 | $1.57 |
-| Same passages, stable tools | 217,339 | 25 | 57 | 4 | $1.16 |
-| **Six full passages, previews and stable tools** | **124,103** | **27** | **50** | **4** | **$0.74** |
-| Five full passages, previews and stable tools | 140,181 | 30 | 46 | 3 | $0.75 |
-
-| Six-passage preference, wins / ties / losses | Reviewer 1 | Reviewer 2 |
-| --- | ---: | ---: |
-| Compared with up to 32 full passages | 5 / 2 / 3 | 5 / 2 / 3 |
-| Compared with five full passages | 3 / 6 / 1 | 3 / 5 / 2 |
-
-## Reference evidence benchmark
+### Evidence review against a direct PDF search
 
 | Experiment | Setup |
 | --- | --- |
 | Sample | Six form questions and four previously extracted guide items from one policy collection. Code was frozen before sampling. Known prior direct comparisons were excluded. |
-| Readily | Earlier Agents SDK reference run with serial tool calls, full shortlist, live APIs, fresh retrieval and an existing index of 6,512 policy vectors |
+| Readily | Reference configuration with serial SDK tool calls, full shortlist and fresh retrieval over 6,512 passage vectors. The deployed reader uses progressive reading and parallel tools, so the figures below are specific to the reference configuration. |
 | Direct Codex | Independent sessions searched the original PDFs with the same tasks and regulatory context. Tools and reading budgets differed. |
 | AI judges | Three separate Codex reviewers scored anonymized lists in shuffled order. Each saw the task, regulatory context, quotations and page references. Method, cost and evidence labels were hidden. |
 | Scoring | Sum the four rubric scores, average across judges, then weight each task equally. Verify quotations separately against the cited pages. |
@@ -122,51 +118,6 @@ Astra starts with up to six full passages and short previews of the remaining sh
 | Direct evidence labels | Reviewers unanimously accepted 4 of 6 proposed direct links. One was disputed and one was judged indirect. |
 | Readily run | 10 completed investigations, 33.5 seconds median per task, $1.65 estimated model cost excluding ingestion and guide extraction |
 
-## Speed and evidence quality
-
-| Evaluation | Setup |
-| --- | --- |
-| Evidence | Two form items and eight previously extracted guide duties from four pairs. Identical tasks, index and ranker. Each run used the full shortlist, fresh search expansion and evidence selection. |
-| Assessment | Three blind AI judges per comparison, independently shuffled per item. Same rubric as above. Scores are comparable within a panel. No expert gold labels. |
-| Timing and cost | One local run per variant with live APIs. Wall time for ten investigations excludes ingestion and document extraction. Prices are estimated from metered usage. Cache hits and service load varied. |
-
-| Scheduling comparison | Seconds | Cost | Mean / 10 | Verified quotes |
-| --- | ---: | ---: | ---: | ---: |
-| 4 workers, serial tools | 74.64 | $1.43 | 7.97 | 54/54 |
-| 8 workers, serial tools | 46.12 | $1.37 | 7.83 | 56/56 |
-| **8 workers, parallel tools** | **37.02** | **$1.65** | **8.07** | **57/57** |
-| 8 workers, parallel tools, adaptive pairing | 52.77 | $1.89 | 7.77 | 61/61 |
-
-| Interpretation | Result |
-| --- | --- |
-| Parallel vs. four workers | 50% lower wall time. The paired score difference was +0.10 with a 95% bootstrap interval of −0.60 to +0.90 across 10,000 resamples. Individual tasks improved or regressed. |
-| Adaptive pairing | No pair retained a joint result under the overlap, context and attribution checks. Pairing is disabled by default. The pairing and baseline trials overlapped in time. |
-
-| Model comparison, 8 workers with parallel tools | Seconds | Cost | Mean / 10 | Verified quotes | Quoted words |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Sol expansion, Astra review | 37.02 | $1.65 | 7.97 | 57/57 | 3,915 |
-| Sol expansion and review | 46.20 | $0.49 | 8.37 | 47/47 | 3,029 |
-
-| Interpretation | Result |
-| --- | --- |
-| Evidence | A fresh panel rescored the same mixed-model output alongside Sol. Sol produced shorter lists but omitted an age exception. The paired difference was +0.40 for Sol with a 95% bootstrap interval of −0.27 to +1.07. |
-| Source extraction | Five identical input windows processed serially, covering 12 form questions and 96 ECM blocks. Both produced the same 20 form checks. Astra proposed 47 guide duties in the sampled blocks and Sol proposed 46. Counts alone cannot establish completeness. |
-| Extraction timing and cost | Astra took 46.16 seconds and cost $0.18. Sol took 88.77 seconds and cost $0.08. Two blind reviewers preferred Astra in one guide window, disagreed on another and tied the remaining three windows. |
-
-## Guide investigation pilot
-
-| Method | Wall time | Estimated cost | Verified citations | Quoted words | Blind preferences |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| **13 independent investigations** | 78.34 s | $1.13 | 79/79 | 6,343 | 2 wins, 2 ties |
-| 6 compound investigations | 56.81 s | $0.64 | 40/40 | 3,242 | 2 wins, 2 ties |
-
-| Design | Details |
-| --- | --- |
-| Sample | From a saved extraction of 442 ECM items, Astra saw 48 duties in eight sections and proposed 11 groups. The first proposal from each of six sections supplied 13 checks. Both runs used the same index, four local workers, Sol expansion and live Astra review. The compound arm includes all grouping calls. Both exclude ingestion and extraction. |
-| Review | Two independent AI reviewers evaluated randomized A/B evidence sets for coverage, attribution, qualifications and relevance. They agreed on all six preferences. A compound review omitted a practitioner credentialing qualification. All 13 checks had linked passages in each run. Citation verification measures exact source matches only. |
-| Retrieval | On the same 19 phrases in six batches, serial and parallel embedding searches took 4.53 s and 1.64 s in total. All 19 ordered top-25 lists matched. This measures the search step alone. |
-| Scope | One run per method on selected related duties. Live investigations remain independent. |
-
 ## Run locally
 
 Use Python 3.12 and Node.js 24. Run the following from the repository root in an activated Python virtual environment.
@@ -186,5 +137,9 @@ npm --prefix web test
 ```
 
 ## Cloud release
+
+The frontend and API share one Cloud Run service. A separate Cloud Run job processes projects. Firestore stores review items, progress and drafts. Cloud Storage holds PDFs, search snapshots and reusable vectors. Configure separate buckets, databases and service accounts for the private and password-protected workspaces. Only the worker needs access to the OpenAI secret.
+
+The hosted demo is a shared workspace with usage-based billing. Anyone with the password can launch reviews, change drafts and delete projects. Use only approved samples. Individual sign-in, per-user permissions and a reviewed retention policy would be needed before using sensitive operational data.
 
 For an existing GCP deployment, enable `discoveryengine.googleapis.com` and grant the worker service account `discoveryengine.rankingConfigs.rank` alongside its Vertex AI prediction permission. Build with `npm --prefix web run build:cloud`, then run `python -m readily.cloud_package` to stage the image inputs. Build from the printed directory. [The release script](deploy/release.ps1) deploys the same image digest to the service and worker using the configured service accounts, Firestore database, storage bucket and Secret Manager versions.

@@ -121,3 +121,25 @@ def test_reject_wrong_execution_unverified_spend_or_invalid_meter(store):
     with pytest.raises(ValueError):
         store.reconcile_hold(key, **receipt)
     assert store.ref(key).get().to_dict()["hold"] == 200_000
+
+
+@pytest.mark.parametrize("action,target", [("pause", "paused"), ("cancel", "cancelled")])
+def test_terminal_reconciliation_finishes_requested_stop(store, action, target):
+    from fastapi import HTTPException
+
+    key = reserve(store)
+    store.control(key, action)
+    assert store.reconcile_hold(
+        key, OWNER, EXECUTION, completed_at=cloud_store.timestamp(), confirmed_micros=10_000
+    )
+    state = store.ref(key).get().to_dict()["state"]
+    assert state["status"] == target and state["canResume"] == (action == "pause")
+    if action == "pause":
+        assert store.control(key, "resume")[1]
+        store.transition(key, "queued", "processing", "Reading PDFs", "Resuming")
+        assert store.allowance(key, reservation="next") == 0.19
+        store.ref(key).update({"state.status": "complete"})
+        # The previous execution's completion time cannot release the new worker's hold.
+        with pytest.raises(HTTPException) as exc:
+            store.delete_project(key)
+        assert exc.value.status_code == 409

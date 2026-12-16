@@ -211,35 +211,6 @@ def test_open_requires_local_preview_ids_and_allows_one_correction(index, number
     assert agent.Investigation(index, ITEM, ranked[:7]).key != case.key
 
 
-def test_microbatch_isolates_attribution_and_reopens_ambiguous_guides(index):
-    from readily.assisted import _joint_selection
-
-    source = [dict(id="rule", document="guide", page=1, quote=Q)]
-    left = dict(ITEM, source=source)
-    right = dict(question=OTHER, checks=[dict(id="second", text=OTHER)], source=source)
-    a, b = start(index).pool[0], agent.materialize(index, f"outside.1.0.{len(OTHER)}")
-    plans = [(dict(pages=[], fallback=[]), ([a, b], False, [])) for _ in range(2)]
-    output = dict(passages=[link(1, context=(2,)), link(2, direct=(2,))], unlinked=[], concerns=[])
-    client = SimpleNamespace(investigate=lambda case: case.answer(output))
-
-    one, two = _joint_selection(index, client, [left, right], plans)
-    assert [e["quote"] for e in one[0]] == [PAGE]
-    assert one[0][0]["directChecks"] == ["first"]
-    assert all(e["checks"] == ["second"] for e in two[0])
-    assert two[0][0]["directChecks"] == [] and two[0][1]["directChecks"] == ["second"]
-    assert one[1]["groupSize"] == 2
-
-    output["concerns"] = decision()["concerns"]
-    assert _joint_selection(index, client, [left, right], plans) is None
-    output.update(passages=[link(1)], unlinked=[2], concerns=[])
-    assert _joint_selection(index, client, [left, right], plans) is None
-    client.investigate = Mock()
-    plans[0][1][0].pop()
-    plans[1][1][0].pop(0)
-    assert _joint_selection(index, client, [left, right], plans) is None
-    client.investigate.assert_not_called()
-
-
 @pytest.mark.parametrize("outage", [True, False])
 def test_hosted_investigation_preserves_initial_expansion_and_degrades_safely(index, outage):
     class Client:

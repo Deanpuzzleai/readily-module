@@ -1,6 +1,5 @@
 """Bounded evidence investigations within a single project's index."""
 
-import os
 import re
 from collections import Counter, defaultdict
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -11,7 +10,7 @@ from time import monotonic
 
 import numpy as np
 
-from .embeddings import query_input
+from .embeddings import DIM, query_input
 from .lexical import lexical_terms
 from .openai_review import MAX_REVIEW_WORKERS
 from .policy_spans import passage
@@ -151,7 +150,7 @@ class Vectors:
         self._bind(keys, available)
 
     @classmethod
-    def restore(cls, db, keys, ai):
+    def restore(cls, db, keys, ai, *, expected_count=None):
         """Bind saved vectors to the same passage coordinates in the same order."""
         obj = cls.__new__(cls)
         obj.ai = ai
@@ -159,7 +158,17 @@ class Vectors:
             key: np.frombuffer(raw, dtype="<f4")
             for key, raw in db.execute("SELECT fingerprint, vector FROM vectors")
         }
+        # A partial index is valid only when it was already partial at publication.
+        if (expected_count is not None and len(available) != expected_count) or not (
+            available.keys() <= {key for _, key in keys}
+        ):
+            raise ValueError("Saved embedding keys do not match the review")
         obj._bind(keys, available)
+        if obj.matrix is not None and (
+            obj.matrix.shape[1] != DIM
+            or not np.allclose(np.linalg.norm(obj.matrix, axis=1), 1, rtol=1e-5)
+        ):
+            raise ValueError("Invalid saved embedding")
         return obj
 
     def _bind(self, keys, available):
@@ -557,15 +566,13 @@ def _prepare(db, item, ai, vectors, ranker, ranges, query_pool=None):
     return trace, plan
 
 
-def investigate(
-    db, item, ai, vectors, ranker, ranges, *, prepared=None, shared=None, query_pool=None
-):
+def investigate(db, item, ai, vectors, ranker, ranges, *, query_pool=None):
     started = monotonic()
-    trace, plan = prepared or _prepare(db, item, ai, vectors, ranker, ranges, query_pool)
+    trace, plan = _prepare(db, item, ai, vectors, ranker, ranges, query_pool)
     try:
         if plan is None:
             raise ValueError("Retrieval unavailable")
-        result = _review(db, item, ai, trace, *plan, shared)
+        result = _review(db, item, ai, trace, *plan)
     except (ValueError, RuntimeError):
         # Preserve the question and its source. Never substitute unreviewed keyword
         # matches for a failed evidence selection.
@@ -728,7 +735,7 @@ def _retrieve(db, item, ai, vectors, ranker, ranges, trace, sdk, query_pool=None
     return chosen, follow, notes
 
 
-def _review(db, item, ai, trace, chosen, follow, notes, shared):
+def _review(db, item, ai, trace, chosen, follow, notes):
     citations = []
     flags = []
     if chosen and getattr(ai, "sdk_review", False) is True:
@@ -756,27 +763,20 @@ def _review(db, item, ai, trace, chosen, follow, notes, shared):
             toolCharacters=MAX_TOOL_CHARS,
             openCharacters=MAX_OPEN_CHARS,
         )
-        if shared is not None:
-            citations, observations = shared
-            trace.update(observations)
-            follow = follow or bool(trace["agentTools"])
-        else:
-            case = Investigation(db, item, chosen, gaps=trace["fallback"])
-            try:
-                result = ai.investigate(case)
-                citations, flags = case.finish(result, trace)
-            except (ValueError, RuntimeError):
-                trace["presented"] = [e["id"] for e in case.pool]
-                trace["agentTools"] = case.steps
-                trace["fallback"].append("investigate")
-                raise
-            follow = follow or bool(result["steps"])
-            if case.retry:
-                notes.append("A follow-up tool failed. Check the available evidence manually.")
-            if not result["valid"] and (trace["rejected"] or not notes):
-                notes.append(
-                    "Some suggested evidence links could not be verified. Check the sources."
-                )
+        case = Investigation(db, item, chosen, gaps=trace["fallback"])
+        try:
+            result = ai.investigate(case)
+            citations, flags = case.finish(result, trace)
+        except (ValueError, RuntimeError):
+            trace["presented"] = [e["id"] for e in case.pool]
+            trace["agentTools"] = case.steps
+            trace["fallback"].append("investigate")
+            raise
+        follow = follow or bool(result["steps"])
+        if case.retry:
+            notes.append("A follow-up tool failed. Check the available evidence manually.")
+        if not result["valid"] and (trace["rejected"] or not notes):
+            notes.append("Some suggested evidence links could not be verified. Check the sources.")
     elif chosen:
         try:
             answer = ai.ask(
@@ -832,128 +832,19 @@ def _review(db, item, ai, trace, chosen, follow, notes, shared):
     }
 
 
-def _same_section(a, b):
-    def pages(item):
-        return {(s["document"], s["page"]) for s in item.get("source", ())}
-
-    return (
-        a.get("section") == b.get("section")
-        and len(a["checks"]) == len(b["checks"]) == 1
-        and a["checks"][0]["id"] != b["checks"][0]["id"]
-        and bool(pages(a) & pages(b))
-    )
-
-
-def _groups(tasks, batch):
-    # Forms can be interleaved with guides. Hold at most one guide for its neighbor.
-    previous = None
-    for row in enumerate(tasks):
-        _, (kind, item) = row
-        if not batch or kind != "guides":
-            if previous and row[0] - previous[0] > 1:
-                yield [previous]
-                previous = None
-            yield [row]
-        elif previous and _same_section(previous[1][1], item):
-            yield [previous, row]
-            previous = None
-        else:
-            if previous:
-                yield [previous]
-            previous = row
-    if previous:
-        yield [previous]
-
-
-def _joint_selection(db, ai, items, prepared):
-    """Share only the reading step. Never truncate either independent retrieval."""
-    from .agent_review import MAX_CALLS, Investigation
-
-    if any(not plan or trace["fallback"] or plan[2] for trace, plan in prepared):
-        return None
-    a, b = (plan[0] for _, plan in prepared)
-    overlap = {e["id"] for e in a} & {e["id"] for e in b}
-    if not overlap or 4 * len(overlap) < max(len(a), len(b)):
-        return None
-    combined = _distinct_ranges([e for pair in zip_longest(a, b) for e in pair if e])
-    size = sum(len(e["quote"]) for e in combined)
-    context = list(dict.fromkeys(s for i in items for s in i.get("regulatoryContext", [])))
-    if size > 32000 or len(combined) > 48 or len(context) > 3:
-        return None
-    checks = [i["checks"][0] for i in items]
-    joint = dict(
-        question="\n".join(i["question"] for i in items),
-        checks=checks,
-        source=list({s["id"]: s for i in items for s in i["source"]}.values()),
-        regulatoryContext=context,
-    )
-    observed = dict(pages=[], rejected=[])
-    for trace, _ in prepared:
-        trace["groupAttempted"] = True
-    try:
-        case = Investigation(db, joint, combined)
-        result = ai.investigate(case)
-        citations, flags = case.finish(result, observed)
-    except (ValueError, RuntimeError):
-        return None
-    # Concerns need their own regulatory anchor. Revisit both in isolation
-    # if there is any ambiguity or the combined answer exhausted a limit.
-    if (
-        not result["valid"]
-        or observed["rejected"]
-        or flags
-        or result.get("repair")
-        or len(citations) >= 10
-        or len(result["steps"]) >= MAX_CALLS
-    ):
-        return None
-    parts = []
-    for check, (trace, _) in zip(checks, prepared):
-        key = check["id"]
-        rows = [
-            dict(
-                e,
-                checks=[key],
-                directChecks=[key] if key in e["directChecks"] else [],
-                qualificationChecks=[key] if key in e["qualificationChecks"] else [],
-            )
-            for e in citations
-            if key in e["checks"]
-        ]
-        if not rows:
-            return None
-        pages = list(dict.fromkeys([*trace["pages"], *observed["pages"]]))
-        parts.append((rows, dict(observed, pages=pages, groupSize=2, sharedCharacters=size)))
-    return parts
-
-
 def investigate_all(folder, tasks, ai, vectors, ranker, ranges, *, control=None):
     """Keep readers busy behind a slow item, without publishing items out of order."""
 
-    def worker(group):
+    def worker(kind, item):
         with connect(folder) as db:
-            args = ai, vectors, ranker, ranges
-            if len(group) == 1:
-                n, (kind, item) = group[0]
-                return {n: (kind, investigate(db, item, *args, query_pool=queries))}
-            started = monotonic()
-            items = [item for _, (_, item) in group]
-            plans = [_prepare(db, item, *args, query_pool=queries) for item in items]
-            parts = _joint_selection(db, ai, items, plans) or [None, None]
-            results = {}
-            for (n, (kind, item)), plan, part in zip(group, plans, parts):
-                row = investigate(db, item, *args, prepared=plan, shared=part)
-                row["analysis"]["trace"]["elapsedMs"] = round((monotonic() - started) * 1000)
-                results[n] = kind, row
-            return results
+            return kind, investigate(db, item, ai, vectors, ranker, ranges, query_pool=queries)
 
     workers = getattr(ai, "review_workers", 8)
     sdk = getattr(ai, "sdk_review", False) is True
     if type(workers) is not int or not 1 <= workers <= (MAX_REVIEW_WORKERS if sdk else 10):
         workers = 8
-    batch = sdk and os.getenv("READILY_MICROBATCH") == "1"
-    groups = _groups(tasks, batch)
-    ready, pending, index = {}, set(), 0
+    queue = enumerate(tasks)
+    ready, pending, index = {}, {}, 0
     # One pool per project, not one pool per item. Never wait on the reader pool
     # from a reader, even if every worker requests embeddings simultaneously.
     with (
@@ -967,16 +858,14 @@ def investigate_all(folder, tasks, ai, vectors, ranker, ranges, *, control=None)
                 yield ready.pop(index)
                 index += 1
             if len(ready) < workers * 3:
-                for group in islice(groups, workers - len(pending)):
+                for n, (kind, item) in islice(queue, workers - len(pending)):
                     if control:
                         control()
-                    pending.add(pool.submit(worker, group))
+                    pending[pool.submit(worker, kind, item)] = n
             if not pending:
                 if ready:
                     raise RuntimeError("Missing review result")
                 return
-            finished, pending = wait(
-                pending, timeout=1 if control else None, return_when=FIRST_COMPLETED
-            )
+            finished, _ = wait(pending, timeout=1 if control else None, return_when=FIRST_COMPLETED)
             for future in finished:
-                ready.update(future.result())
+                ready[pending.pop(future)] = future.result()

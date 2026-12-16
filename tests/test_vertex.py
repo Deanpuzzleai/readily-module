@@ -146,6 +146,32 @@ def test_gateway_timeout_is_not_replayed(provider):
         ask(model)
     assert len(requests) == 1 and model.budget.reserved == 0
     assert model.budget.stats()["failedAttempts"] == {"review_http_504": 1}
+    assert model.budget.spent > 0
+
+
+def test_token_refresh_failure_releases_unspent_reservation(provider):
+    model, requests, _ = provider
+    model.token = Mock(side_effect=RuntimeError("Credential refresh failed"))
+    with pytest.raises(RuntimeError, match="Credential"):
+        ask(model)
+    assert not requests
+    assert model.budget.spent == model.budget.reserved == 0
+
+
+@pytest.mark.parametrize("failure", [httpx.ConnectError("offline"), httpx.Response(429)])
+def test_embedding_failure_before_inference_only_charges_the_successful_retry(
+    provider, monkeypatch, failure
+):
+    model, _, _ = provider
+    response = httpx.Response(
+        200,
+        json={"usageMetadata": {"promptTokenCount": 16}, "embedding": {"values": [1] * vertex.DIM}},
+    )
+    monkeypatch.setattr(model.client, "post", Mock(side_effect=[failure, response]))
+    model.vector("Query")
+    assert model.budget.spent == 16 * vertex.VECTOR
+    assert model.budget.reserved == 0
+    assert model.budget.stats()["calls"] == {"embedding": 2, "failed": 1}
 
 
 @pytest.mark.parametrize(

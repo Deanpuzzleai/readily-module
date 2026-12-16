@@ -19,7 +19,7 @@ pytestmark = pytest.mark.anyio
 async def review(tmp_path):
     submitted = []
     app = FastAPI()
-    app.include_router(projects.router(tmp_path / "projects", tmp_path, launch=submitted.append))
+    app.include_router(projects.router(tmp_path / "projects", launch=submitted.append))
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://local"
     ) as client:
@@ -46,7 +46,7 @@ async def test_queue_commands_preserve_uploads_and_only_resume_once(review):
     assert paused["status"] == "paused" and paused["canResume"] and paused["resumeNote"]
     assert (await client.post(url + "/pause")).json() == paused
     # A previously queued worker can still wake up after the pause.
-    project_worker.run(submitted[0], submitted[0].parent)
+    project_worker.run(submitted[0])
     assert (await client.get(url)).json()["project"] == paused
     first, second = await asyncio.gather(client.post(url + "/resume"), client.post(url + "/resume"))
     assert first.json()["status"] == second.json()["status"] == "queued" and len(submitted) == 2
@@ -80,7 +80,7 @@ async def test_stop_during_analysis_keeps_results_and_reuses_prepared_tasks(
     monkeypatch.setattr(project_worker, "_extract", extract)
     monkeypatch.setattr(project_worker, "append", hold_after_first)
     with ThreadPoolExecutor(max_workers=1) as pool:
-        work = pool.submit(project_worker.run, folder, folder.parent)
+        work = pool.submit(project_worker.run, folder)
         try:
             assert ready.wait(10)
             assert (await client.post(url + "/pause")).json()["status"] == "pausing"
@@ -102,7 +102,7 @@ async def test_stop_during_analysis_keeps_results_and_reuses_prepared_tasks(
     assert (await client.post(url + "/resume")).json()["status"] == "queued"
     assert submitted == [folder, folder]
     monkeypatch.setattr(project_worker, "_extract", lambda _: pytest.fail("reparsed input"))
-    project_worker.run(folder, folder.parent)
+    project_worker.run(folder)
     done = (await client.get(url)).json()
     assert done["project"]["status"] == "complete" and done["cursor"] == 2
     assert done["forms"][:1] == state["forms"] and done["forms"][1]["number"] == 2
@@ -116,9 +116,9 @@ async def test_restart_settles_only_abandoned_commands(review):
         progress(db, status="pausing")
     with worker_lock(folder) as acquired:
         assert acquired
-        projects.router(folder.parent, folder.parent.parent, launch=submitted.append)
+        projects.router(folder.parent, launch=submitted.append)
         assert (await client.get(url)).json()["project"]["status"] == "pausing"
-    projects.router(folder.parent, folder.parent.parent, launch=submitted.append)
+    projects.router(folder.parent, launch=submitted.append)
     assert (await client.get(url)).json()["project"]["status"] == "paused"
     assert (await client.post(url + "/cancel")).json()["status"] == "cancelled"
     assert submitted == [folder]

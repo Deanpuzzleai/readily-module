@@ -60,7 +60,7 @@ async def test_stop_before_claim_is_idempotent_and_cancel_is_final(api):
     for _ in range(2):
         response = await api.client.post(url + "/pause")
         assert response.json()["status"] == "paused" and response.json()["canResume"]
-    cloud_worker.run(api.store, key, api.root)
+    cloud_worker.run(api.store, key)
     assert (await api.client.get(url)).json()["cursor"] == 0
     assert (await api.client.post(url + "/cancel")).json()["status"] == "cancelled"
     assert (await api.client.post(url + "/resume")).status_code == 409
@@ -72,7 +72,7 @@ async def test_project_delete_is_scoped_and_removes_durable_results(api):
     store = api.store
     other, other_url = await submit(api)
     for name in (key, other):
-        cloud_worker.run(store, name, api.root)
+        cloud_worker.run(store, name)
         ref = store.ref(name)
         for group in ("drafts", "additions", "traces"):
             ref.collection(group).document("one").set({"data": b"test"})
@@ -116,9 +116,15 @@ async def test_delete_rejects_unsettled_projects(api, state):
     assert api.store.ref(key).get().to_dict()["state"]["status"] == state
 
 
-async def test_failed_cleanup_stays_blocked_until_retried(api, monkeypatch):
-    key, url = await submit(api)
-    assert (await api.client.post(url + "/pause")).json()["status"] == "paused"
+@pytest.mark.parametrize("draft", [True, False])
+async def test_failed_cleanup_stays_blocked_until_retried(api, monkeypatch, draft):
+    if draft:
+        key = api.store.create("Draft")["id"]
+        url = f"{PROJECTS}/{key}"
+        assert (await upload(api.client, url, "policy", POLICY)).status_code == 201
+    else:
+        key, url = await submit(api)
+        assert (await api.client.post(url + "/pause")).json()["status"] == "paused"
     store = api.store
     original = cloud_store._delete_object
     target = next(iter(store.bucket))
@@ -129,14 +135,33 @@ async def test_failed_cleanup_stays_blocked_until_retried(api, monkeypatch):
         original(obj)
 
     monkeypatch.setattr(cloud_store, "_delete_object", interrupted)
-    assert (await api.client.delete(url + "/permanent")).status_code == 503
+    assert (await api.client.delete(url if draft else url + "/permanent")).status_code == 503
+    assert target in store.bucket
     assert (await api.client.get(PROJECTS)).json()["projects"][0]["status"] == "deleting"
     assert (await api.client.get(url + "/files")).status_code == 404
+    assert (await api.client.post(url + "/start")).status_code == 404
     assert (await api.client.post(url + "/resume")).status_code == 404
     assert (await api.client.get(url)).status_code == 404
     monkeypatch.setattr(cloud_store, "_delete_object", original)
     assert (await api.client.delete(url + "/permanent")).status_code == 204
     assert not store.bucket and not store.db.records
+
+
+async def test_storage_pointers_cannot_read_another_project(api):
+    key, url = await submit(api)
+    other, _ = await submit(api)
+    cloud_worker.run(api.store, key)
+    ref = api.store.ref(key)
+    policy = next(r for r in ref.collection("files").stream() if r.to_dict()["role"] == "policy")
+    # Even identical PDFs uploaded to two projects must use their own object.
+    peer = api.store.ref(other).collection("files").document(policy.id).get().to_dict()
+    policy.reference.update({"blob": peer["blob"]})
+    assert (await api.client.get(f"{url}/files/{policy.id}")).status_code == 409
+    first = ref.collection("items").document("00000001")
+    path = other + "/items/large"
+    api.store.bucket[path] = first.get().to_dict()["data"]
+    first.set({"kind": "forms", "object": path})
+    assert (await api.client.get(url)).status_code == 409
 
 
 async def test_cancelled_project_can_be_removed_only_after_settlement(api):
@@ -146,7 +171,7 @@ async def test_cancelled_project_can_be_removed_only_after_settlement(api):
     assert (await api.client.delete(url + "/permanent")).status_code == 409
     api.store.ref(key).update({"hold": 0})
     assert (await api.client.delete(url + "/permanent")).status_code == 204
-    cloud_worker.run(api.store, key, api.root)  # A delayed worker cannot revive a deleted project.
+    cloud_worker.run(api.store, key)  # A delayed worker cannot revive a deleted project.
     assert not api.store.bucket
     assert not api.store.ref(key).get().exists
 
@@ -161,7 +186,7 @@ async def test_pause_after_publication_reuses_snapshot_and_retains_results(api, 
             assert api.store.control(key, "pause")[0]["status"] == "pausing"
 
     monkeypatch.setattr(cloud_store.Publisher, "item_ready", pause_after_one)
-    cloud_worker.run(api.store, key, api.root)
+    cloud_worker.run(api.store, key)
     paused = (await api.client.get(url)).json()
     assert paused["cursor"] == 1 and paused["project"]["status"] == "paused"
     assert paused["project"]["checkpoint"] and paused["project"]["canResume"]
@@ -169,7 +194,7 @@ async def test_pause_after_publication_reuses_snapshot_and_retains_results(api, 
         assert (await api.client.post(url + "/resume")).json()["status"] == "queued"
     assert api.jobs == [key, key]
     monkeypatch.setattr(project_worker, "_extract", lambda _: pytest.fail("Repeated extraction"))
-    cloud_worker.run(api.store, key, api.root)
+    cloud_worker.run(api.store, key)
     complete = (await api.client.get(url)).json()
     assert complete["project"]["status"] == "complete" and complete["cursor"] == 3
     assert complete["forms"][0] == paused["forms"][0]
@@ -187,7 +212,7 @@ async def test_cancel_wins_race_with_immutable_index_upload(api, monkeypatch):
         publish(publisher, db)
 
     monkeypatch.setattr(cloud_store.Publisher, "index_ready", cancel)
-    cloud_worker.run(api.store, key, api.root)
+    cloud_worker.run(api.store, key)
     view = (await api.client.get(url)).json()
     assert view["cursor"] == 0 and view["project"]["status"] == "cancelled"
     assert (await api.client.post(url + "/resume")).status_code == 409
@@ -218,7 +243,7 @@ async def test_ai_stop_blocks_new_calls_and_carries_usage_into_resume(api, monke
         limits.append(limit)
         return SimpleNamespace(budget=Allowance(limit), close=lambda: None)
 
-    def simulated(folder, root, db, *, publish, ai, control):
+    def simulated(folder, db, *, publish, ai, control):
         budget = ai.budget
         cost = 7_125_000 if uncapped else 125_000
         budget.hold("review", cost + 25_000)
@@ -232,10 +257,10 @@ async def test_ai_stop_blocks_new_calls_and_carries_usage_into_resume(api, monke
 
     monkeypatch.setattr(cloud_worker, "review_client", client)
     monkeypatch.setattr(cloud_worker, "process", simulated)
-    cloud_worker.run(api.store, key, api.root)
+    cloud_worker.run(api.store, key)
     assert (await api.client.get(url)).json()["project"]["status"] == "paused"
     assert (await api.client.post(url + "/resume")).status_code == 200
-    cloud_worker.run(api.store, key, api.root)
+    cloud_worker.run(api.store, key)
     record = api.store.ref(key).get().to_dict()
     stats = record["state"]["ai"]
     assert stats["calls"]["review"] == 2 and not stats["capped"]
@@ -356,7 +381,7 @@ async def test_openai_project_uses_sdk_for_both_routes_and_publishes_verified_qu
     ):
         assert (await upload(api.client, url, role, text)).status_code == 201
     assert (await api.client.post(url + "/start")).status_code == 202
-    cloud_worker.run(api.store, key, api.root)
+    cloud_worker.run(api.store, key)
     result = (await api.client.get(url)).json()
     assert result["project"]["status"] == "complete"
     assert result["project"]["ai"]["calls"] == {"investigate": 2}
@@ -423,7 +448,7 @@ async def test_duplicate_upload_never_queues_twice_and_fresh_review_only_reuses_
 
     first, start = await draft()
     assert (await api.client.post(start)).status_code == 202
-    cloud_worker.run(api.store, first, api.root)
+    cloud_worker.run(api.store, first)
     assert len(embeds) == 1 and len(selections) == 2
     second, start = await draft()
     duplicate = await api.client.post(start)
@@ -433,7 +458,7 @@ async def test_duplicate_upload_never_queues_twice_and_fresh_review_only_reuses_
     assert (await api.client.post(start + "?fresh=true")).status_code == 202
     assert (await api.client.post(start)).status_code == 202
     assert api.jobs == [first, second]
-    cloud_worker.run(api.store, second, api.root)
+    cloud_worker.run(api.store, second)
     assert len(embeds) == 1 and len(selections) == 4
     assert api.store.ref(second).get().to_dict()["state"]["reusedPolicyVectors"] == 1
     assert api.store.drafts(second)["drafts"] == {}
@@ -441,7 +466,7 @@ async def test_duplicate_upload_never_queues_twice_and_fresh_review_only_reuses_
         assert (await api.client.post(url)).status_code == 202
     key, url = await draft(policy=POLICY + " Changed.")
     assert (await api.client.post(url)).status_code == 202
-    cloud_worker.run(api.store, key, api.root)
+    cloud_worker.run(api.store, key)
     assert len(embeds) == 2
     blobs = [k for k in api.store.bucket if k.startswith("derived/")]
     assert len(blobs) == 2
@@ -449,7 +474,7 @@ async def test_duplicate_upload_never_queues_twice_and_fresh_review_only_reuses_
         api.store.bucket[b] = b"damaged"
     key, url = await draft(form="1. Does the plan record appeal deadlines?")
     assert (await api.client.post(url)).status_code == 202
-    cloud_worker.run(api.store, key, api.root)
+    cloud_worker.run(api.store, key)
     assert len(embeds) == 3
     # Reconstruct legacy cache membership from the checkpoint. The newer
     # project's shared vectors must remain until the last user deletes them.
@@ -561,7 +586,7 @@ async def test_inventory_tracks_pending_and_indexed_files_without_exposing_stora
     pending = (await api.client.get(url + "/files")).json()["files"]
     assert len(pending) == 3
     assert all(f["eligible"] is None and f["uploadedAt"].endswith("+00:00") for f in pending)
-    cloud_worker.run(api.store, key, api.root)
+    cloud_worker.run(api.store, key)
     rows = (await api.client.get(url + "/files")).json()["files"]
     assert {f["role"] for f in rows} == {"policy", "guide", "form"}
     assert {f["id"]: f["uploadedAt"] for f in rows} == {f["id"]: f["uploadedAt"] for f in pending}
@@ -576,7 +601,7 @@ async def test_inventory_tracks_pending_and_indexed_files_without_exposing_stora
 
 async def test_legacy_cloud_inventory_uses_server_creation_time(api, monkeypatch):
     key, url = await submit(api)
-    cloud_worker.run(api.store, key, api.root)
+    cloud_worker.run(api.store, key)
     with api.store.index(key) as folder, cloud_store.connect(folder) as db:
         db.execute("ALTER TABLE files DROP COLUMN uploaded_at")
     files = api.store.ref(key).collection("files")
@@ -604,8 +629,8 @@ async def test_cloud_worker_publishes_ordered_items_and_exact_quotes(api):
     assert api.jobs == [key]
     assert (await upload(client, url, "policy", "Late addition")).status_code == 409
     assert (await client.post(url + "/search", json={"q": "appeal"})).status_code == 409
-    cloud_worker.run(api.store, key, api.root)
-    cloud_worker.run(api.store, key, api.root)  # Re-delivery must not republish immutable objects.
+    cloud_worker.run(api.store, key)
+    cloud_worker.run(api.store, key)  # Re-delivery must not republish immutable objects.
     view = (await client.get(url)).json()
     assert view["project"]["status"] == "complete" and view["cursor"] == 3
     assert view["base"]["snapshot"] == key
@@ -629,7 +654,7 @@ async def test_related_pages_are_scoped_deduplicated_and_excluded(api):
     first, url = await submit(api)
     other, second = await submit(api, "Staff must notify drivers of road closures.")
     for key in (first, other):
-        cloud_worker.run(api.store, key, api.root)
+        cloud_worker.run(api.store, key)
 
     async def lookup(base, ids):
         return await api.client.post(base + "/related", json={"q": "appeal", "exclude": ids})
@@ -649,7 +674,7 @@ async def test_analyst_search_keeps_distinct_matches_on_a_cited_page(api):
     second = "An appeal may be delayed unless urgent."
     policy = f"{first} A different task. {second}"
     key, url = await submit(api, policy)
-    cloud_worker.run(api.store, key, api.root)
+    cloud_worker.run(api.store, key)
     query = {"q": "appeal request"}
     manual = (await api.client.post(url + "/search", json=query)).json()["hits"]
     assert [e["quote"] for e in manual] == [first, second]
@@ -675,7 +700,7 @@ async def test_analyst_search_reserves_room_for_multiple_documents_and_bounds_re
     ]:
         assert (await upload(api.client, url, role, text)).status_code == 201
     await api.client.post(url + "/start")
-    cloud_worker.run(api.store, key, api.root)
+    cloud_worker.run(api.store, key)
     for path, count in (("/search", 8), ("/related", 10)):
         response = await api.client.post(url + path, json={"q": "appeal", "exclude": []})
         hits = response.json()["hits"]
@@ -698,7 +723,7 @@ async def test_reviewer_can_promote_repeated_source_and_save_an_original_or_new_
     endpoint = url + "/obligations"
     assert (await client.post(endpoint, json=body)).status_code == 409
     await client.post(url + "/start")
-    cloud_worker.run(api.store, key, api.root)
+    cloud_worker.run(api.store, key)
     before = (await client.get(url)).json()
     assert before["cursor"] == 2
     assert (await client.get(url + "/drafts")).json()["counts"] == {"forms": 2, "guides": 0}
@@ -742,7 +767,7 @@ async def test_diagnostics_are_separate_from_normal_row_data(api, monkeypatch):
         publish(self, state, kind, dict(item, analysis=dict(trace=trace, status="partial")))
 
     monkeypatch.setattr(cloud_store.Publisher, "item_ready", traced)
-    cloud_worker.run(api.store, key, api.root)
+    cloud_worker.run(api.store, key)
     assert "trace" not in (await api.client.get(url)).json()["forms"][0]["analysis"]
     assert (await api.client.get(url + "/traces/form/1")).json() == trace
     assert (await api.client.get(url + "/traces/guide/1")).json() == trace
@@ -754,7 +779,7 @@ async def test_diagnostics_are_separate_from_normal_row_data(api, monkeypatch):
     ) as client:
         assert (await client.get(url + "/traces/form/1")).status_code == 404
     shared, route = await submit(api)
-    cloud_worker.run(api.store, shared, api.root)
+    cloud_worker.run(api.store, shared)
     assert "trace" not in (await api.client.get(route)).json()["forms"][0]["analysis"]
     assert (await api.client.get(route + "/traces/form/1")).status_code == 404
 
@@ -764,7 +789,7 @@ async def test_draft_revisions_and_project_isolation(api):
     key, url = await submit(api)
     other, second = await submit(api, POLICY.replace("appeal", "grievance"))
     for project in (key, other):
-        cloud_worker.run(api.store, project, api.root)
+        cloud_worker.run(api.store, project)
     doc = (await client.get(url)).json()["forms"][0]["evidence"][0]["document"]
     assert (await client.get(f"{url}/documents/{doc}/pdf")).content.endswith(POLICY.encode())
     assert (await client.get(f"{second}/documents/{doc}/pdf")).status_code == 404
@@ -806,7 +831,7 @@ async def test_interruption_preserves_only_the_published_cursor(api, monkeypatch
 
     monkeypatch.setattr(cloud_store.Publisher, "item_ready", fail_second)
     with pytest.raises(SystemExit):
-        cloud_worker.run(api.store, key, api.root)
+        cloud_worker.run(api.store, key)
     view = (await api.client.get(url)).json()
     assert view["project"]["status"] == "failed" and "internal" not in view["project"]["error"]
     assert view["cursor"] == len(view["forms"]) == 1 and not view["guideReviews"]
@@ -818,7 +843,7 @@ async def test_draft_choices_are_bound_to_the_published_item_and_index(api):
     key, url = await submit(api)
     other, second = await submit(api, POLICY.replace("appeal", "grievance"))
     for project in (key, other):
-        cloud_worker.run(api.store, project, api.root)
+        cloud_worker.run(api.store, project)
     item = (await api.client.get(url)).json()["forms"][0]
     passage = item["evidence"][0]
     doc = passage["document"]
@@ -962,7 +987,7 @@ async def test_unavailable_provider_keeps_items_without_substituting_keyword_res
     monkeypatch.setattr(vertex, "VertexReview", offline)
     key, url = await submit(api)
     api.store.ref(key).update({"state.assisted": True})
-    cloud_worker.run(api.store, key, api.root)
+    cloud_worker.run(api.store, key)
     view = (await api.client.get(url)).json()
     assert view["project"]["status"] == "complete" and view["cursor"] == 3
     assert view["project"]["mode"] == "AI-assisted review"
@@ -979,7 +1004,7 @@ async def test_exhausted_capped_workspace_never_downgrades_to_text(api, monkeypa
     monkeypatch.setenv("READILY_AI_LIMIT", "1")
     key, url = await submit(api)
     api.store.ref(key).update({"state.assisted": True})
-    cloud_worker.run(api.store, key, api.root)
+    cloud_worker.run(api.store, key)
     view = (await api.client.get(url)).json()
     assert view["project"]["status"] == "failed" and view["cursor"] == 0
     assert "unavailable" in view["project"]["error"]
