@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from hashlib import sha256
 from html import escape
 from pathlib import Path
+from urllib.parse import quote
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response
@@ -24,6 +25,7 @@ from .project_store import (
     SCHEMA,
     changes,
     connect,
+    inventory,
     progress,
     read_page,
     status,
@@ -127,11 +129,16 @@ def validate_upload(role, name, request):
         raise HTTPException(400, "Choose a PDF and a valid document type.")
 
 
-def pdf_response(db, doc, read_bytes):
-    row = db.execute("SELECT sha,meta FROM files WHERE id=?", (doc,)).fetchone()
-    if not row or not row["meta"] or not json.loads(row["meta"])["eligible"]:
+def pdf_response(db, doc, read_bytes, *, library=False):
+    row = db.execute("SELECT name,sha,meta FROM files WHERE id=?", (doc,)).fetchone()
+    if not row or not row["meta"]:
         raise HTTPException(404, "PDF unavailable.")
-    if json.loads(row["meta"])["restricted"]:
+    meta = json.loads(row["meta"])
+    # Out-of-scope policies can be inspected in Files, never cited. Their text is
+    # not indexed, so there is no safe preview for restricted originals.
+    if not meta["eligible"] and (not library or meta["restricted"]):
+        raise HTTPException(404, "PDF unavailable.")
+    if meta["restricted"]:
         sections = "".join(
             f'<section id="page={n}"><h2>Page {n}</h2><pre>{escape(text)}</pre></section>'
             for n, text in db.execute(
@@ -147,7 +154,7 @@ def pdf_response(db, doc, read_bytes):
     return Response(
         raw,
         media_type="application/pdf",
-        headers={"Content-Disposition": f'inline; filename="{doc}.pdf"'},
+        headers={"Content-Disposition": "inline; filename*=UTF-8''" + quote(row["name"], safe="")},
     )
 
 
@@ -278,6 +285,19 @@ def router(root: Path, source_root: Path, *, launch=None):
             headers={"X-Accel-Buffering": "no"},
         )
 
+    @api.get("/{key}/files")
+    def files(key: str):
+        with connect(directory(key)) as db:
+            return {"files": inventory(db)}
+
+    @api.get("/{key}/files/{doc}")
+    def original(key: str, doc: str):
+        folder = directory(key)
+        with connect(folder) as db:
+            return pdf_response(
+                db, doc, lambda: (folder / (doc + ".pdf")).read_bytes(), library=True
+            )
+
     @api.put("/{key}/files", status_code=201)
     async def upload(key: str, role: str, name: str, request: Request):
         folder = directory(key)
@@ -310,10 +330,12 @@ def router(root: Path, source_root: Path, *, launch=None):
                 ).fetchone()
                 if count >= MAX_FILES or used + size > MAX_PROJECT:
                     raise HTTPException(413, "Use up to 1,000 PDFs and 2 GiB per project.")
+                if "uploaded_at" not in {r["name"] for r in db.execute("PRAGMA table_info(files)")}:
+                    db.execute("ALTER TABLE files ADD COLUMN uploaded_at TEXT")
                 try:
                     db.execute(
-                        "INSERT INTO files(id,role,name,sha,size) VALUES(?,?,?,?,?)",
-                        (doc, role, name, checksum, size),
+                        "INSERT INTO files(id,role,name,sha,size,uploaded_at) VALUES(?,?,?,?,?,?)",
+                        (doc, role, name, checksum, size, datetime.now(timezone.utc).isoformat()),
                     )
                 except sqlite3.IntegrityError:
                     raise HTTPException(

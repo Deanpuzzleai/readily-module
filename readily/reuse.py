@@ -1,5 +1,6 @@
 """Narrow reuse boundaries for completed projects and identical policy inputs."""
 
+import os
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
@@ -30,7 +31,13 @@ def runtime_version():
 def _manifest(files, state):
     # Filenames supply fallback policy titles in the parser.
     rows = sorted((f["role"], f["name"], f["sha"]) for f in files)
-    return fingerprint(runtime_version(), state.get("openai", False), rows)
+    variant = None
+    if state.get("openai"):
+        variant = (
+            os.getenv("READILY_PARALLEL_TOOLS", "1") == "1",
+            os.getenv("READILY_MICROBATCH") == "1",
+        )
+    return fingerprint(runtime_version(), variant, rows)
 
 
 def remember_completed(store, files, state):

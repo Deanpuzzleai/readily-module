@@ -22,13 +22,16 @@ async function walk(entry: FileSystemEntry, files: File[]) {
 
 export async function droppedFiles(data: DataTransfer) {
   // Snapshot entries before the browser releases access to the drag data.
-  const parts = Array.from(data.items).filter(i => i.kind === 'file')
-    .map(i => ({entry: i.webkitGetAsEntry?.(), file: i.getAsFile()}))
+  const parts = Array.from(data.items ?? []).filter(i => i.kind === 'file').map(i => {
+    const entry = i.webkitGetAsEntry?.()
+    return {entry, file:entry ? null : i.getAsFile()}
+  })
   if (!parts.length) return Array.from(data.files)
   const files: File[] = []
   for (const {entry, file} of parts) {
     if (entry) await walk(entry, files)
     else if (file) files.push(file)
+    else throw Error('Incomplete file selection')
   }
   return files
 }
@@ -137,6 +140,27 @@ async function startProject(id:string, path:string, signal:AbortSignal, show?:Sh
   return reuse ? match.id as string : undefined
 }
 
+async function putFile(path:string, role:Role, file:File, signal:AbortSignal, cloud:boolean) {
+  const query = new URLSearchParams(cloud ? {role} : {role,name:file.name})
+  const init:RequestInit = {method:'PUT', body:file, signal, headers:{
+    'Content-Type':'application/pdf',
+    ...(cloud ? {'X-Readily-File':encodeURIComponent(file.name),
+      'X-Readily-Upload':crypto.randomUUID().replaceAll('-','')} : {}),
+  }}
+  const url = '/api/projects'+path+'/files?'+query
+  // Only cloud file PUTs accept replay tokens. Never repeat project creation or /start.
+  for (let attempt=0; ; attempt++) {
+    const retry = cloud && attempt<2
+    try {
+      const response = await projectFetch(url,init)
+      if (!retry || ![408,429,500,502,503,504].includes(response.status)) return checked(response)
+    } catch (error) {
+      if (!retry || signal.aborted || !(error instanceof TypeError)) throw error
+    }
+    await new Promise(resolve=>setTimeout(resolve,(300+Math.random()*200)*2**attempt))
+  }
+}
+
 export async function uploadProject(name: string, docs: Documents, signal: AbortSignal,
   progress: (sent: number) => void, assisted = false, openai = false, showDuplicate?:ShowDuplicate) {
   const jobs = roles.flatMap(role => docs[role].map(file => ({role,file})))
@@ -150,9 +174,7 @@ export async function uploadProject(name: string, docs: Documents, signal: Abort
     while (!failure && !signal.aborted && next < jobs.length) {
       const {role,file} = jobs[next++]
       try {
-        const query = new URLSearchParams(cloud ? {role} : {role,name:file.name})
-        await request(path+'/files?'+query, {method:'PUT', body:file, signal,
-          headers:{'Content-Type':'application/pdf',...(cloud ? {'X-Readily-File':encodeURIComponent(file.name)} : {})}})
+        await putFile(path,role,file,signal,cloud)
         progress(++sent)
       } catch (error) {
         failure ||= file.name + ' — ' + (error instanceof Error ? error.message : 'Upload failed.')

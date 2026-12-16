@@ -80,6 +80,7 @@ def stage():
         "requirements-cloud.txt",
         "web/dist/index.html",
         "web/dist/mark.svg",
+        "web/dist/readily.png",
         "readily/login.html",
     ):
         _copy(ROOT, Path(name), dest)

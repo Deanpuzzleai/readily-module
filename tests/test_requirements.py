@@ -53,7 +53,7 @@ def test_expansion_can_add_search_terms_but_never_change_source_checks(tmp_path,
     with connect(tmp_path, create=True) as db:
         db.executescript(SCHEMA)
         db.execute(
-            "INSERT INTO files VALUES(?,?,?,?,?,?)",
+            "INSERT INTO files(id,role,name,sha,size,meta) VALUES(?,?,?,?,?,?)",
             ("p", "policy", "p", "p", 0, encode(meta)),
         )
         db.execute("INSERT INTO pages VALUES(?,?,?)", ("p", 1, text))

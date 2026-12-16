@@ -12,7 +12,7 @@ PRAGMA journal_mode=WAL;
 CREATE TABLE state (payload TEXT NOT NULL, overview TEXT);
 CREATE TABLE files (
     id TEXT PRIMARY KEY, role TEXT NOT NULL, name TEXT NOT NULL,
-    sha TEXT NOT NULL, size INTEGER NOT NULL, meta TEXT,
+    sha TEXT NOT NULL, size INTEGER NOT NULL, meta TEXT, uploaded_at TEXT,
     UNIQUE(role,sha)
 );
 CREATE TABLE pages (
@@ -61,6 +61,30 @@ def worker_lock(folder):
 
 def status(db):
     return json.loads(db.execute("SELECT payload FROM state").fetchone()[0])
+
+
+def file_record(doc, data, uploaded_at):
+    """Only expose display fields. Pending files have no verified PDF access yet."""
+    meta = json.loads(data.get("meta") or "{}")
+    return dict(
+        id=doc,
+        name=data["name"],
+        role=data["role"],
+        size=data["size"],
+        uploadedAt=uploaded_at,
+        totalPages=meta.get("total_pages"),
+        eligible=meta.get("eligible"),
+        restricted=meta.get("restricted"),
+        code=meta.get("code"),
+    )
+
+
+def inventory(db):
+    # Older immutable snapshots predate the per-file upload timestamp.
+    return [
+        file_record(row["id"], row, row.get("uploaded_at"))
+        for row in map(dict, db.execute("SELECT * FROM files ORDER BY role,name COLLATE NOCASE,id"))
+    ]
 
 
 def update(db, **changes):

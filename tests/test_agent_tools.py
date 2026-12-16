@@ -30,7 +30,7 @@ def policy(db, doc, *pages, eligible=True):
         revised=None,
     )
     db.execute(
-        "INSERT INTO files VALUES (?, 'policy', ?, ?, 0, ?)",
+        "INSERT INTO files(id,role,name,sha,size,meta) VALUES (?, 'policy', ?, ?, 0, ?)",
         (doc, doc, doc, json.dumps(meta)),
     )
     for n, text in enumerate(pages, 1):

@@ -27,7 +27,8 @@ def collect(pages, checks, model=None):
             revised=None,
         )
         db.execute(
-            "INSERT INTO files VALUES('doc','policy','example.pdf','x',1,?)", (encode(meta),)
+            "INSERT INTO files(id,role,name,sha,size,meta) VALUES('doc','policy','example.pdf','x',1,?)",
+            (encode(meta),),
         )
         for i, text in enumerate(pages, 1):
             db.execute("INSERT INTO pages VALUES('doc',?,?)", (i, text))

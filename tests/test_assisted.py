@@ -28,6 +28,46 @@ def test_query_normalization_preserves_terms_and_duration():
     assert terms == match_terms("Cargo inspection within 14 days?")
 
 
+def test_slow_reader_does_not_block_refilling_workers_or_change_order(index, monkeypatch):
+    from threading import Event
+
+    third = Event()
+
+    def fake(db, item, *args):
+        if item == 0:
+            assert third.wait(timeout=5)
+        if item == 2:
+            third.set()
+        return item
+
+    monkeypatch.setattr("readily.assisted.investigate", fake)
+    tasks = [("forms", n) for n in range(12)]
+    assert (
+        list(investigate_all(index, tasks, SimpleNamespace(review_workers=2), None, None, {}))
+        == tasks
+    )
+
+
+def test_only_adjacent_duties_in_the_same_source_section_can_share_a_reader():
+    from readily.assisted import _groups
+
+    def guide(key, section, page):
+        return "guides", dict(
+            section=section, checks=[dict(id=key)], source=[dict(document="guide", page=page)]
+        )
+
+    tasks = [
+        guide("a", "one", 1),
+        ("forms", ITEM),
+        guide("b", "one", 1),
+        guide("c", "two", 1),
+        guide("d", "two", 2),
+        guide("e", "three", 2),
+    ]
+    assert [[i for i, row in g] for g in _groups(tasks, True)] == [[1], [0, 2], [3], [4], [5]]
+    assert all(len(g) == 1 for g in _groups(tasks, False))
+
+
 def test_sibling_passages_survive_while_contained_crops_share_one_citation():
     from readily.assisted import _distinct_ranges
 
@@ -211,7 +251,7 @@ def index(tmp_path):
             revised=None,
         )
         db.execute(
-            "INSERT INTO files VALUES('doc','policy','policy.pdf','hash',1,?)",
+            "INSERT INTO files(id,role,name,sha,size,meta) VALUES('doc','policy','policy.pdf','hash',1,?)",
             (encode(meta),),
         )
         db.executemany("INSERT INTO pages VALUES('doc',?,?)", enumerate(pages, 1))

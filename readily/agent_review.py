@@ -2,8 +2,11 @@
 
 import asyncio
 import json
+import os
 import sqlite3
+from contextlib import closing
 from hashlib import sha256
+from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
@@ -18,6 +21,11 @@ from .vertex import SYSTEM
 
 MAX_CALLS = 6
 MAX_TOOL_CHARS = 3200
+MAX_PARALLEL = 3
+PARALLEL_HINT = (
+    f"Request up to {MAX_PARALLEL} independent calls together using only IDs already "
+    "observed. Submit a correction alone."
+)
 INSTRUCTIONS = (
     SYSTEM
     + """
@@ -107,6 +115,7 @@ VERSION = sha256(
             [(name, cls.model_json_schema(), desc) for name, (cls, desc) in TOOLS.items()],
             MAX_CALLS,
             MAX_TOOL_CHARS,
+            PARALLEL_HINT,
         ]
     ).encode()
 ).hexdigest()[:16]
@@ -247,6 +256,37 @@ def resolve(item, pool, output):
     return selected, flags, errors
 
 
+def _lookup(db, pool, name, raw):
+    """Do not mutate the pool until all sibling calls have read the same IDs."""
+    from .agent_tools import read_context, search
+
+    step = dict(name=name, ids=[])
+    error = "Use a known tool and its required fields."
+    try:
+        require_safe_text(raw)
+        params = TOOLS[name][0].model_validate_json(raw).model_dump()
+        step["fingerprint"] = sha256(encode(params).encode()).hexdigest()[:20]
+        error = f"Use a passage ID from 1 to {len(pool)}."
+        if name == "search":
+            error += " Use 0 for project search and a phrase of 3–180 characters."
+        fn = search if name == "search" else read_context
+        return step, fn(db, pool, **params), None
+    except sqlite3.OperationalError:
+        error = "The policy index was unavailable."
+    except (ValueError, TypeError, KeyError):
+        pass
+    return step, [], error
+
+
+def _read_only(uri, pool, name, raw):
+    try:
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            db.row_factory = sqlite3.Row
+            return _lookup(db, pool, name, raw)
+    except sqlite3.OperationalError:
+        return dict(name=name, ids=[]), [], "The policy index was unavailable."
+
+
 class Investigation:
     """IDs are local to this item. Keep only coordinates and hashes in the trace."""
 
@@ -255,6 +295,8 @@ class Investigation:
         self.item = item
         self.pool = _join_fragments(db, chosen)
         self.steps = []
+        self.parallel = os.getenv("READILY_PARALLEL_TOOLS", "1") == "1"
+        self.retry = False
         packet = comparison_payload(item, [])
         packet["remaining"] = MAX_CALLS
         if gaps:
@@ -263,7 +305,7 @@ class Investigation:
         self.payload = encode(packet)
         require_safe_text(self.payload)
         self.key = sha256(
-            encode([VERSION, self.payload, [e["id"] for e in self.pool]]).encode()
+            encode([VERSION, self.parallel, self.payload, [e["id"] for e in self.pool]]).encode()
         ).hexdigest()
 
     @property
@@ -271,31 +313,56 @@ class Investigation:
         # A failure on the last ordinary call still gets one correction.
         if self.steps and self.steps[-1].get("stopped"):
             return 0
-        if len(self.steps) == MAX_CALLS and self.steps[-1].get("invalid"):
+        if len(self.steps) == MAX_CALLS and self.retry:
             return 1
         return max(0, MAX_CALLS - len(self.steps))
 
     def call(self, name, raw):
-        from .agent_tools import read_context, search
-
         if not self.remaining:
             return encode(dict(remaining=0, error="Tool limit reached. Finish now."))
-        retry = bool(self.steps and self.steps[-1].get("invalid"))
-        step = dict(name=name, ids=[])
-        if retry:
-            step["retry"] = True
-        self.steps.append(step)
-        error = "Use a known tool and its required fields."
+        return self._merge([_lookup(self.db, self.pool, name, raw)])[0]
+
+    async def turn(self, calls):
+        limit = MAX_PARALLEL if self.parallel and not self.retry else 1
+        accepted = calls[: min(limit, self.remaining)]
+        pool = tuple(self.pool)
+        # In-memory indexes and uncommitted transactions must stay on their owner.
+        path = self.db.execute("PRAGMA database_list").fetchone()[2]
+        if len(accepted) > 1 and path and not self.db.in_transaction:
+            uri = Path(path).as_uri() + "?mode=ro"
+            reads = await asyncio.gather(
+                *(asyncio.to_thread(_read_only, uri, pool, *call) for call in accepted)
+            )
+        else:
+            reads = [_lookup(self.db, pool, *call) for call in accepted]
+        replies = self._merge(reads) if reads else []
+        skipped = encode(dict(remaining=self.remaining, note="Call skipped at the turn limit."))
+        return replies + [skipped] * (len(calls) - len(accepted))
+
+    def _merge(self, reads):
+        # Assign IDs and deduplicate in request order, independent of completion order.
+        retry, self.retry = self.retry, False
+        replies = []
+        turn = len(self.steps) + 1
+        for step, ids, error in reads:
+            if len(reads) > 1:
+                step["group"] = turn
+            if retry:
+                step["retry"] = True
+            self.steps.append(step)
+            result = dict(error=error) if error else self._observe(step, ids)
+            if "error" in result:
+                self.retry = step["invalid"] = True
+                if retry:
+                    step["stopped"] = True
+                    result["action"] = "Finish using verified observations."
+                else:
+                    result["action"] = "Correct the call once or finish."
+            replies.append(result)
+        return [encode(dict(remaining=self.remaining, **result)) for result in replies]
+
+    def _observe(self, step, ids):
         try:
-            require_safe_text(raw)
-            params = TOOLS[name][0].model_validate_json(raw).model_dump()
-            step["fingerprint"] = sha256(encode(params).encode()).hexdigest()[:20]
-            error = f"Use a passage ID from 1 to {len(self.pool)}."
-            if name == "search":
-                error += " Use 0 for project search and a phrase of 3–180 characters."
-            fn = search if name == "search" else read_context
-            ids = fn(self.db, self.pool, **params)
-            error = "A passage could not be verified. Choose another passage or query."
             seen = {e["id"] for e in self.pool}
             out, entries = [], []
             for identity in ids[:6]:
@@ -311,27 +378,20 @@ class Investigation:
                 seen.add(identity)
             self.pool.extend(entries)
             step["ids"] = [e["id"] for e in entries]
-            result = dict(remaining=self.remaining, passages=out)
+            result = dict(passages=out)
             if step.get("limited"):
                 result["note"] = "Some results exceeded the reading limit. Narrow the search."
             elif not out:
                 result["note"] = (
                     "No new matches. Change wording or read a nearby passage."
-                    if name == "search"
+                    if step["name"] == "search"
                     else "No new nearby text. Try another passage or search."
                 )
-            return encode(result)
+            return result
         except sqlite3.OperationalError:
-            error = "The policy index was unavailable."
+            return dict(error="The policy index was unavailable.")
         except (ValueError, TypeError, KeyError):
-            pass
-        step["invalid"] = True
-        if retry:
-            step["stopped"] = True
-        action = (
-            "Finish using verified observations." if retry else "Correct the call once or finish."
-        )
-        return encode(dict(remaining=self.remaining, error=error, action=action))
+            return dict(error="A passage could not be verified. Choose another passage or query.")
 
     def answer(self, output):
         require_safe_text(encode(output))
@@ -340,7 +400,7 @@ class Investigation:
             output=output,
             steps=self.steps,
             errors=sorted(set(errors)),
-            valid=not errors and not (self.steps and self.steps[-1].get("invalid")),
+            valid=not errors and not self.retry,
         )
 
     def finish(self, result, trace):
@@ -369,6 +429,7 @@ async def _run(case, key, budget, *, transport=None):
         ModelSettings,
         OpenAIResponsesModel,
         RunConfig,
+        RunHooks,
         Runner,
         set_tracing_disabled,
     )
@@ -380,15 +441,31 @@ async def _run(case, key, budget, *, transport=None):
     set_tracing_disabled(True)
     meter = SDKMeter(budget)
 
-    def tool(name, schema, description):
-        async def invoke(ctx, raw):
-            return case.call(name, raw)
+    class ToolTurn(RunHooks):
+        """One shared read batch per SDK turn, started on the first invocation."""
 
+        async def on_llm_end(self, context, agent, response):
+            self.calls = {
+                c.call_id: (c.name, c.arguments)
+                for c in response.output
+                if c.type == "function_call" and c.name in TOOLS
+            }
+            self.batch = None
+
+        async def invoke(self, ctx, raw):
+            if self.batch is None:
+                self.batch = asyncio.create_task(case.turn(list(self.calls.values())))
+            replies = await self.batch
+            return replies[list(self.calls).index(ctx.tool_call_id)]
+
+    turn = ToolTurn()
+
+    def tool(name, schema, description):
         return FunctionTool(
             name=name,
             description=description,
             params_json_schema=schema.model_json_schema(),
-            on_invoke_tool=invoke,
+            on_invoke_tool=turn.invoke,
             is_enabled=lambda ctx, agent: case.remaining > 0,
         )
 
@@ -409,13 +486,13 @@ async def _run(case, key, budget, *, transport=None):
             )
             agent = Agent(
                 name="Review",
-                instructions=INSTRUCTIONS,
+                instructions=INSTRUCTIONS + (PARALLEL_HINT if case.parallel else ""),
                 tools=[tool(name, *spec) for name, spec in TOOLS.items()],
                 model=OpenAIResponsesModel(model=ASTRA, openai_client=api),
                 output_type=Selection,
                 model_settings=ModelSettings(
                     store=False,
-                    parallel_tool_calls=False,
+                    parallel_tool_calls=case.parallel,
                     max_tokens=OUTPUT_LIMIT,
                     reasoning=Reasoning(effort="medium"),
                     response_include=["reasoning.encrypted_content"],
@@ -424,10 +501,10 @@ async def _run(case, key, budget, *, transport=None):
             config = RunConfig(tracing_disabled=True)
             async with asyncio.timeout(135):
                 result = await Runner.run(
-                    agent, case.payload, max_turns=MAX_CALLS + 2, run_config=config
+                    agent, case.payload, max_turns=MAX_CALLS + 2, run_config=config, hooks=turn
                 )
                 answer = case.answer(result.final_output.model_dump())
-                if not answer["errors"] or (case.steps and case.steps[-1].get("invalid")):
+                if not answer["errors"] or case.retry:
                     return answer
                 # Correct only mechanically invalid selections, once. No further tools,
                 # new sources, free-form provider messages or new investigation budget.

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { ArrowLeft, ArrowRight, BookOpen, ChevronLeft, ChevronRight, CircleAlert, CircleCheck,
   ClipboardList, Cloud, Download, FileText, HardDrive, LoaderCircle, PanelLeft, Paperclip, WifiOff, X } from 'lucide-react'
 import { Brand } from './Brand'
+import { ProjectFiles } from './ProjectFiles'
 import { downloadCsv } from './csv'
 import { blank, choices, deskApi, deskHash, deskRoute, draftReview, exportName, exportRows, keyFor, pageUrl, restoreDraft, reviewed, tabCopy,
   type Draft, type EvidenceData, type Excerpt, serialize } from './evidence'
@@ -121,7 +122,10 @@ function RunStatus({project,ready,reconnecting,details}: {
     failed ? project.error || detail : running ? detail : projectMode(project)
   return <div className={'ev-run' + (failed || reconnecting ? ' ev-stale' : '')}>
     <div className="ev-run-content">
-      <strong className="ev-project-name" title={project.name}>{project.name}</strong>
+      <div className="ev-run-project">
+        <strong className="ev-project-name" title={project.name}>{project.name}</strong>
+        <ProjectFiles project={project}/>
+      </div>
       <div className="ev-run-status" role="status" aria-atomic="true">
         {reconnecting ? <WifiOff size={16}/> : failed ? <CircleAlert size={16}/> :
           running ? <LoaderCircle className="ev-spin" size={16}/> : <CircleCheck size={16}/>}

@@ -1,21 +1,23 @@
-# <img src="web/public/mark.svg" alt="" width="32" align="center"> Readily
+# <img src="web/public/readily.png" alt="Readily" width="200">
 
-[Open the workspace](https://readily-shared-920971973825.us-central1.run.app/) · [Open a sample review](https://readily-shared-920971973825.us-central1.run.app/#project/25e1090c06e24a919154e26bf5772f5b/form/1)
+[Open the workspace](https://readily-shared-vrahwkoevq-uc.a.run.app/) · [Open the Medi-Cal review](https://readily-shared-vrahwkoevq-uc.a.run.app/#project/0091699c9c96475d8ded9796a7e3be53/form/1)
 
 Readily helps a compliance analyst find and verify policy language. It links each excerpt to the original PDF, surfaces possible exceptions and leaves every decision to the reviewer.
 
-The demo uses a shared password. Anyone with access can see uploaded files and edit drafts. **Use public or fictional documents only.**
+The demo uses a shared password. Anyone with access can see files and edit drafts. Upload only documents cleared for that audience.
 
 ## Review a project
 
-Upload searchable policy PDFs and at least one regulatory document. Each project has its own search index. Open items as they become available.
+Choose individual PDFs or a folder of searchable policies, including subfolders. Add at least one regulatory document. Each project has its own search index. Open items as they become available.
 
 | Workflow | Input | Reviewer action | Output |
 | --- | --- | --- | --- |
 | Form review | Submission Review Form and any referenced All Plan Letter (APL) | Compare passages, open the source page, select citations and record a response | CSV response draft |
 | Policy review | Policy guide or standalone APL | Review proposed obligations, check source coverage and identify policies to update or write | CSV action list |
 
-In the sample project, open **Question 3** to compare a replacement ride rule with a weather exception. Switch to **Obligations** to inspect the source for each proposed duty. Only selected citations enter the draft.
+In the Medi-Cal review, open **Files** to see the 373 policies, questionnaire, APL and ECM guide. The list includes upload times, sizes, page counts and original filenames. All 373 policies were parsed. The automated search covers 251 policies and labels 122 with explicit out-of-scope program markings. For a document with a sensitive link, the reader shows redacted text.
+
+Open **Form review** to compare a question with the cited wording. Switch to **Obligations** to review individual duties. Use **Inspect source coverage** to check for omissions. Only selected citations enter the draft.
 
 ## Architecture
 
@@ -36,14 +38,14 @@ flowchart TD
     J -->|Review items| D
 ```
 
-Cloud projects use Vertex AI embeddings and Gemini when AI assistance is enabled. The optional OpenAI workflow uses GPT-6.2 Sol for search expansion and GPT-6.3 Astra for obligation extraction and evidence review. The agent can search for missing material, read adjacent text or finish. Code reconstructs citations from source offsets. If the AI allowance runs out, the workspace continues with text search.
+Cloud projects use Vertex AI embeddings and Gemini when AI assistance is enabled. The optional OpenAI workflow uses GPT-6.2 Sol for search expansion and GPT-6.3 Astra for obligation extraction and evidence review. Eight workers investigate independent items and publish them in source order. An agent can search for missing material, read adjacent text or finish. Up to three independent reads can run together within a turn. The server reconstructs citations from source offsets. If the AI allowance runs out, the workspace continues with text search.
 
 ## Evidence benchmark
 
 | Experiment | Setup |
 | --- | --- |
 | Sample | Six form questions and four previously extracted guide items from one policy collection. Code was frozen before sampling. Known prior direct comparisons were excluded. |
-| Readily | Production Agents SDK workflow run locally with live APIs, fresh retrieval and an existing index of 6,512 policy vectors |
+| Readily | Agents SDK reference run with serial tool calls, live APIs, fresh retrieval and an existing index of 6,512 policy vectors |
 | Direct Codex | Independent sessions searched the original PDFs with the same tasks and regulatory context. Tools and reading budgets differed. |
 | AI judges | Three separate Codex reviewers scored anonymized lists in shuffled order. Each saw the task, regulatory context, quotations and page references. Method, cost and evidence labels were hidden. |
 | Scoring | Sum the four rubric scores, average across judges, then weight each task equally. Verify quotations separately against the cited pages. |
@@ -65,6 +67,37 @@ Cloud projects use Vertex AI embeddings and Gemini when AI assistance is enabled
 | Paired score difference | +0.10 points for Readily. The 95% interval across 10,000 paired bootstrap samples was −0.67 to +0.87. No clear winner. |
 | Direct evidence labels | Reviewers unanimously accepted 4 of 6 proposed direct links. One was disputed and one was judged indirect. |
 | Readily run | 10 completed investigations, 33.5 seconds median per task, $1.65 estimated model cost excluding ingestion and guide extraction |
+
+## Speed and evidence quality
+
+| Evaluation | Setup |
+| --- | --- |
+| Evidence | Two form items and eight previously extracted guide duties from four pairs. Identical tasks, index and ranker. Fresh search expansion and evidence selection in each run. |
+| Assessment | Three blind AI judges per comparison, independently shuffled per item. Same rubric as above. Scores are comparable within a panel. No expert gold labels. |
+| Timing and cost | One local run per variant with live APIs. Wall time for ten investigations excludes ingestion and document extraction. Prices are estimated from metered usage. Cache hits and service load varied. |
+
+| Scheduling comparison | Seconds | Cost | Mean / 10 | Verified quotes |
+| --- | ---: | ---: | ---: | ---: |
+| 4 workers, serial tools | 74.64 | $1.43 | 7.97 | 54/54 |
+| 8 workers, serial tools | 46.12 | $1.37 | 7.83 | 56/56 |
+| **8 workers, parallel tools** | **37.02** | **$1.65** | **8.07** | **57/57** |
+| 8 workers, parallel tools, adaptive pairing | 52.77 | $1.89 | 7.77 | 61/61 |
+
+| Interpretation | Result |
+| --- | --- |
+| Parallel vs. four workers | 50% lower wall time. The paired score difference was +0.10 with a 95% bootstrap interval of −0.60 to +0.90 across 10,000 resamples. Individual tasks improved or regressed. |
+| Adaptive pairing | No pair retained a joint result under the overlap, context and attribution checks. Pairing is disabled by default. The pairing and baseline trials overlapped in time. |
+
+| Model comparison, 8 workers with parallel tools | Seconds | Cost | Mean / 10 | Verified quotes | Quoted words |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Sol expansion, Astra review | 37.02 | $1.65 | 7.97 | 57/57 | 3,915 |
+| Sol expansion and review | 46.20 | $0.49 | 8.37 | 47/47 | 3,029 |
+
+| Interpretation | Result |
+| --- | --- |
+| Evidence | A fresh panel rescored the same mixed-model output alongside Sol. Sol produced shorter lists but omitted an age exception. The paired difference was +0.40 for Sol with a 95% bootstrap interval of −0.27 to +1.07. |
+| Source extraction | Five identical input windows processed serially, covering 12 form questions and 96 ECM blocks. Both produced the same 20 form checks. Astra proposed 47 guide duties in the sampled blocks and Sol proposed 46. Counts alone cannot establish completeness. |
+| Extraction timing and cost | Astra took 46.16 seconds and cost $0.18. Sol took 88.77 seconds and cost $0.08. Two blind reviewers preferred Astra in one guide window, disagreed on another and tied the remaining three windows. |
 
 ## Run locally
 

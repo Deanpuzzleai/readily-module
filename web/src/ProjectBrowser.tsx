@@ -4,6 +4,7 @@ import { EvidenceDesk } from './EvidenceDesk'
 import { Brand } from './Brand'
 import type { EvidenceData } from './evidence'
 import { ProjectHome } from './ProjectHome'
+import { ProjectFiles } from './ProjectFiles'
 import type { Listing, Project } from './projects'
 import { onSessionChange, projectFetch, resumeSession, sessionPaused } from './session'
 import './progress.css'
@@ -27,6 +28,7 @@ function Preparation({project:p, message}:{project?:Project, message:string}) {
     <section className="panel" aria-live="polite">
       <div className="prep-symbol">{failed || message ? <CircleAlert size={24}/> : <LoaderCircle size={24}/>}</div>
       <h1>{p?.name ?? 'Opening project'}</h1>
+      {p && <ProjectFiles project={p}/>}
       <p>{message || p?.error || p?.detail || 'Checking progress…'}</p>
       {p && !failed && <>
         <ol>{stages.map((stage,i)=><li key={stage} className={i<current?'finished':i===current?'current':''}>

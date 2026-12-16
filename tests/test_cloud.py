@@ -1,6 +1,7 @@
 """Cloud routes and worker with in-memory Firestore and Storage stand-ins."""
 
 import json
+from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 from secrets import token_urlsafe
@@ -233,6 +234,65 @@ async def test_duplicate_upload_never_queues_twice_and_fresh_review_only_reuses_
     assert len(embeds) == 3
 
 
+@pytest.mark.parametrize("recover", [True, False])
+async def test_upload_retries_aborted_transaction_without_reuploading(api, monkeypatch, recover):
+    class Aborted(Exception):
+        grpc_status_code = SimpleNamespace(name="ABORTED")
+
+    key = api.store.create("Folder")["id"]
+    transact = cloud_store.transact
+    objects = []
+
+    def contention(db, register):
+        objects.append(list(api.store.bucket))
+        if len(objects) == 1:
+            raise Aborted()
+        if not recover or len(objects) == 2:
+            raise ValueError("transaction retries exhausted") from Aborted()
+        return transact(db, register)
+
+    monkeypatch.setattr(cloud_store, "sleep", lambda _: None)
+    monkeypatch.setattr(cloud_store, "transact", contention)
+    response = await upload(api.client, PROJECTS + "/" + key, "policy", POLICY)
+    assert len(objects) == 3 and objects[0] == objects[1] == objects[2]
+    assert response.status_code == (201 if recover else 503)
+    assert len(api.store.bucket) == len(api.store.files(key)) == int(recover)
+
+
+async def test_lost_upload_response_is_replayable_without_deleting_a_committed_file(
+    api, monkeypatch
+):
+    key = api.store.create("Folder")["id"]
+    path = PROJECTS + "/" + key + "/files?role=policy"
+    headers = {
+        "content-type": "application/pdf",
+        "x-readily-file": "policy.pdf",
+        "x-readily-upload": "a" * 32,
+    }
+    raw = b"%PDF-1.7\n" + POLICY.encode()
+    transact = cloud_store.transact
+
+    def lost_response(db, register):
+        transact(db, register)
+        raise TimeoutError
+
+    monkeypatch.setattr(cloud_store, "transact", lost_response)
+    with pytest.raises(TimeoutError):
+        await api.client.put(path, headers=headers, content=raw)
+    original = api.store.bucket.copy()
+    assert len(original) == 1
+    monkeypatch.setattr(cloud_store, "transact", transact)
+    assert (await api.client.put(path, headers=headers, content=raw)).status_code == 201
+    assert (
+        len(api.store.files(key)) == api.store.ref(key).get().to_dict()["state"]["documents"] == 1
+    )
+    for change in ({"x-readily-file": "other.pdf"}, {"x-readily-upload": "b" * 32}):
+        assert (
+            await api.client.put(path, headers={**headers, **change}, content=raw)
+        ).status_code == 409
+    assert api.store.bucket == original
+
+
 async def test_upload_cleanup_preserves_the_successful_object_until_discard(api):
     client = api.client
     created = await client.post(PROJECTS, json={"name": "Draft"})
@@ -264,6 +324,47 @@ async def test_tls_origin_and_loopback_preview_are_scoped_to_their_actual_hosts(
             {"origin": "http://127.0.0.1:8061"},
         ):
             assert (await api.client.get(PROJECTS, headers={**headers, **bad})).status_code == 403
+
+
+async def test_inventory_tracks_pending_and_indexed_files_without_exposing_storage(api):
+    key, url = await submit(api)
+    pending = (await api.client.get(url + "/files")).json()["files"]
+    assert len(pending) == 3
+    assert all(f["eligible"] is None and f["uploadedAt"].endswith("+00:00") for f in pending)
+    cloud_worker.run(api.store, key, api.root)
+    rows = (await api.client.get(url + "/files")).json()["files"]
+    assert {f["role"] for f in rows} == {"policy", "guide", "form"}
+    assert {f["id"]: f["uploadedAt"] for f in rows} == {f["id"]: f["uploadedAt"] for f in pending}
+    for row in rows:
+        assert row["name"] == row["role"] + ".pdf" and row["totalPages"] == 1
+        assert row["eligible"] and not row["restricted"]
+        assert "blob" not in row and "sha" not in row
+        pdf = await api.client.get(f"{url}/files/{row['id']}")
+        assert pdf.status_code == 200 and len(pdf.content) == row["size"]
+    assert (await api.client.get(PROJECTS + "/" + "0" * 32 + "/files")).status_code == 404
+
+
+async def test_legacy_cloud_inventory_uses_server_creation_time(api, monkeypatch):
+    key, url = await submit(api)
+    cloud_worker.run(api.store, key, api.root)
+    with api.store.index(key) as folder, cloud_store.connect(folder) as db:
+        db.execute("ALTER TABLE files DROP COLUMN uploaded_at")
+    files = api.store.ref(key).collection("files")
+    for snapshot in files.stream():
+        data = snapshot.to_dict()
+        del data["uploadedAt"]
+        snapshot.reference.set(data)
+    created = datetime(2026, 1, 1, 9, 45, tzinfo=timezone.utc)
+    stream = type(files).stream
+
+    def legacy(ref):
+        for snapshot in stream(ref):
+            snapshot.create_time = created
+            yield snapshot
+
+    monkeypatch.setattr(type(files), "stream", legacy)
+    rows = (await api.client.get(url + "/files")).json()["files"]
+    assert len(rows) == 3 and all(f["uploadedAt"] == created.isoformat() for f in rows)
 
 
 async def test_cloud_worker_publishes_ordered_items_and_exact_quotes(api):

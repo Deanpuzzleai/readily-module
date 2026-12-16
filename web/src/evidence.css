@@ -16,7 +16,8 @@
 .ev-upload .ev-sources .link { max-width: 100% }
 .ev-upload .ev-selected > div { min-width: 0; max-width: 100% }
 .ev-upload .ev-selected button:first-child { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis }
-.ev-project-name { width: var(--rail); flex: none; color: #193d35; font-size: 14px; letter-spacing: -.2px }
+.ev-run-project { display:flex; align-items:center; gap:10px; min-width:0; max-width:34%; flex:none }
+.ev-project-name { color: #193d35; font-size: 14px; letter-spacing: -.2px }
 .ev-run-status { white-space: nowrap }
 .ev-run-status span, .ev-run-count span { color: #3d605a }
 .ev-stale .ev-run-status span { color: #795312 }
@@ -110,7 +111,7 @@
 @media (max-width:1170px) {
   .desk .evidence { height: max(600px,calc(100dvh - var(--bar) - var(--bottom) - var(--gap) - var(--run-height,0px) - 44px)) }
   .ev-run-content { width: 95%; gap: 12px }
-  .ev-project-name { width: 20vw }
+  .ev-run-project { max-width: 29% }
 }
 @media (max-width:1050px) {
   .desk .ev-storage { display: none }
@@ -131,10 +132,10 @@
   .desk .reader { height: min(66dvh,570px); flex: auto }
   .desk .nav { gap: 7px }
   .desk .ev-home { padding-left: 10px; margin-left: 3px }
-  .desk .logo span { display: none }
+  .desk .logo { width: 30px }
   .ev-run-content { display: grid; width: min(94%,680px); grid-template-columns: minmax(0,1fr) auto auto; gap: 7px;
     padding: 9px 0; height: auto; min-height: 66px; font-size: 12px }
-  .ev-project-name { width: auto }
+  .ev-run-project { max-width: none }
   .ev-run-status { grid-column: 1/-1; grid-row: 2; gap: 6px }
   .ev-run-count { grid-column: 2; gap: 6px }
   .ev-run-count progress { width: 80px }
@@ -142,13 +143,13 @@
 }
 @media (max-width:700px) {
   .desk nav { margin-left: 0 }
-  .desk .logo span { display: inline }
+  .desk .logo { width: 128px }
   .ev-run-content { width: 94% }
 }
 @media (max-width:500px) {
-  .desk .logo span { display: none }
+  .desk .logo { width: 30px }
   .ev-run-content { grid-template-columns: minmax(0,1fr) auto; gap: 7px 10px }
-  .ev-project-name { grid-column: 1 }
+  .ev-run-project { grid-column: 1; gap: 6px }
   .ev-warnings, .ev-details { grid-column: 2; grid-row: 1; padding: 3px 7px }
   .ev-run-status { grid-column: 1/-1; grid-row: 2 }
   .ev-run-count { grid-column: 1/-1; grid-row: 3; width: 100% }
@@ -156,7 +157,7 @@
   .ev-run-count strong { margin-left: auto; padding: 3px 7px }
   .ev-run-content:not(:has(progress)) .ev-run-status { grid-column: 1 }
   .ev-run-content:not(:has(progress)) .ev-run-count { grid-column: 2; grid-row: 2 }
-  .ev-run-content:not(:has(.ev-warnings,.ev-details)) .ev-project-name { grid-column: 1/-1 }
+  .ev-run-content:not(:has(.ev-warnings,.ev-details)) .ev-run-project { grid-column: 1/-1 }
   .desk nav button { gap: 5px; padding: 0 2px }
   .desk .section-head { flex-wrap: wrap }
 }

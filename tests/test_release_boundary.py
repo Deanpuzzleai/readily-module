@@ -23,6 +23,7 @@ def test_release_contains_only_runtime_files_and_imports_in_isolation(tmp_path, 
         shutil.copyfile(source, tmp_path / source.relative_to(root))
     (tmp_path / "web/dist/index.html").write_text('<meta name="readily-build" content="cloud">')
     (tmp_path / "web/dist/mark.svg").write_text("<svg/>")
+    (tmp_path / "web/dist/readily.png").write_bytes(b"logo")
     (tmp_path / "web/dist/assets/main.js").write_text("void 0")
     weights = tmp_path / minilm.DEFAULT / "weights"
     weights.parent.mkdir(parents=True)

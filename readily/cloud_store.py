@@ -11,15 +11,16 @@ from datetime import datetime, timezone
 from functools import lru_cache
 from hashlib import sha256
 from pathlib import Path
+from random import uniform
 from tempfile import TemporaryDirectory
 from threading import Lock
-from time import monotonic
+from time import monotonic, sleep
 from uuid import uuid4
 
 from fastapi import HTTPException
 
 from .curation import curate, reference_ranges
-from .project_store import connect, read_page, status
+from .project_store import connect, file_record, inventory, read_page, status
 from .projects import MAX_FILES, MAX_PROJECT, initial_state
 from .sources import digest, encode
 
@@ -59,6 +60,12 @@ def timestamp():
     return datetime.now(timezone.utc).isoformat()
 
 
+def upload_time(snapshot):
+    # Legacy file records have a server creation timestamp but no uploadedAt field.
+    created = getattr(snapshot, "create_time", None)
+    return snapshot.to_dict().get("uploadedAt") or (created.isoformat() if created else None)
+
+
 class Workspace:
     def __init__(self, db, bucket):
         self.db, self.bucket = db, bucket
@@ -92,7 +99,7 @@ class Workspace:
         self.ref(key).create(dict(state=state, roles=[], size=0))
         return state
 
-    def add_file(self, key, role, name, raw):
+    def add_file(self, key, role, name, raw, upload_id=None):
         ref = self.ref(key)
         checksum = sha256(raw).hexdigest()
         doc = checksum[:16] if role == "policy" else role + "_" + checksum[:16]
@@ -106,14 +113,31 @@ class Workspace:
             project = require(ref.get(transaction=tx))
             state = project["state"]
             guard(state, "uploading")
+            existing = file.get(transaction=tx)
+            if existing.exists:
+                saved = existing.to_dict()
+                if (
+                    upload_id
+                    and saved.get("uploadId") == upload_id
+                    and saved["sha"] == checksum
+                    and saved["name"] == name
+                ):
+                    return False  # The browser lost the first response.
+                raise HTTPException(409, "An identical PDF already exists in this section.")
             size = project["size"] + len(raw)
             if state["documents"] >= MAX_FILES or size > MAX_PROJECT:
                 raise HTTPException(413, "Use up to 1,000 PDFs and 2 GiB per project.")
-            if file.get(transaction=tx).exists:
-                raise HTTPException(409, "An identical PDF already exists in this section.")
             tx.create(
                 file,
-                dict(role=role, name=name, sha=checksum, size=len(raw), blob=blob.name),
+                dict(
+                    role=role,
+                    name=name,
+                    sha=checksum,
+                    size=len(raw),
+                    blob=blob.name,
+                    uploadedAt=timestamp(),
+                    uploadId=upload_id,
+                ),
             )
             tx.update(
                 ref,
@@ -124,11 +148,29 @@ class Workspace:
                 },
             )
 
-        try:
-            transact(self.db, register)
-        except HTTPException:
-            blob.delete(if_generation_match=blob.generation)
-            raise
+            return True
+
+        # Firestore retries commit contention, but reads can also be aborted.
+        # Reuse this exact object. A timeout may mean a successful commit, so
+        # only remove an object after a known rejection or confirmed replay.
+        for attempt in range(3):
+            try:
+                created = transact(self.db, register)
+            except HTTPException:
+                blob.delete(if_generation_match=blob.generation)
+                raise
+            except Exception as exc:
+                cause = exc.__cause__ if isinstance(exc, ValueError) else exc
+                if getattr(getattr(cause, "grpc_status_code", None), "name", None) != "ABORTED":
+                    raise
+                if attempt == 2:
+                    blob.delete(if_generation_match=blob.generation)
+                    raise HTTPException(503, "Upload temporarily busy. Retry this PDF.") from exc
+                sleep(uniform(0.15, 0.4) * 2**attempt)
+            else:
+                if created is False:
+                    blob.delete(if_generation_match=blob.generation)
+                break
         return {"id": doc}
 
     def discard(self, key):
@@ -167,7 +209,7 @@ class Workspace:
         """Advisory USD balance after existing holds. Only allowance() can reserve it."""
         try:
             limit = int(float(os.environ["READILY_AI_TOTAL"]) * 1e6)
-            doc = self.db.collection("meter").document("inference")
+            doc = self.db.collection("meter").document(os.getenv("READILY_METER", "inference"))
             snap = doc.get(retry=None, timeout=2)
             used = snap.to_dict()["used"] if snap.exists else 0
             if type(used) is not int or used < 0:
@@ -184,7 +226,10 @@ class Workspace:
                 raise ValueError("Invalid AI spend")
             self._settle_hold(key, reservation, math.ceil(spent))
             return 0
-        doc = self.db.collection("meter").document("inference")
+        # Only a job operator can assign an isolated one-off budget. Persist its
+        # name with the reservation so a later reconciliation uses the same ledger.
+        meter = os.getenv("READILY_METER", "inference")
+        doc = self.db.collection("meter").document(meter)
         ref = self.ref(key)
         limit = int(float(os.getenv("READILY_AI_TOTAL", "0")) * 1e6)
         maximum = int(float(os.getenv("READILY_AI_LIMIT", "0")) * 1e6)
@@ -203,6 +248,7 @@ class Workspace:
                     ref,
                     dict(
                         hold=amount,
+                        meter=meter,
                         reservation=reservation,
                         execution=execution,
                         heldAt=timestamp(),
@@ -228,7 +274,6 @@ class Workspace:
         return self._settle_hold(key, reservation, confirmed_micros, execution, completed)
 
     def _settle_hold(self, key, reservation, charged, execution=None, completed=None):
-        doc = self.db.collection("meter").document("inference")
         ref = self.ref(key)
 
         def settle(tx):
@@ -236,6 +281,7 @@ class Workspace:
             hold = project.get("hold", 0)
             if not hold or "reservation" not in project or project["reservation"] != reservation:
                 return False
+            doc = self.db.collection("meter").document(project.get("meter", "inference"))
             used = require(doc.get(transaction=tx))["used"]
             if type(used) is not int or type(hold) is not int or not 0 < hold <= used:
                 raise ValueError("Inconsistent reservation meter")
@@ -496,6 +542,22 @@ class Workspace:
                 del self.cache[next(iter(self.cache))]
         # Holding entry keeps this directory alive across concurrent evictions.
         yield Path(entry.name)
+
+    def files(self, key):
+        ref = self.ref(key)
+        project = require(ref.get())
+        if "index" not in project:
+            return [
+                file_record(s.id, s.to_dict(), upload_time(s))
+                for s in ref.collection("files").stream()
+            ]
+        with self.index(key) as folder, connect(folder) as db:
+            rows = inventory(db)
+        if any(row["uploadedAt"] is None for row in rows):
+            times = {s.id: upload_time(s) for s in ref.collection("files").stream()}
+            for row in rows:
+                row["uploadedAt"] = row["uploadedAt"] or times.get(row["id"])
+        return rows
 
     def pdf(self, key, doc):
         file = require(self.ref(key).collection("files").document(doc).get())

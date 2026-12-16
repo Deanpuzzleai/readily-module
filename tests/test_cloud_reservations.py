@@ -36,6 +36,19 @@ def test_stale_holds_cannot_be_released_by_another_worker(store):
     assert store.ai_remaining() == 0.30
 
 
+def test_operator_job_keeps_the_default_ledger_intact_even_on_reconciliation(store, monkeypatch):
+    monkeypatch.setenv("READILY_METER", "special")
+    key = reserve(store)
+    monkeypatch.delenv("READILY_METER")
+    assert store.ai_remaining() == 0.50
+    assert store.reconcile_hold(
+        key, OWNER, EXECUTION, completed_at=cloud_store.timestamp(), confirmed_micros=15_000
+    )
+    assert store.ai_remaining() == 0.50
+    monkeypatch.setenv("READILY_METER", "special")
+    assert store.ai_remaining() == 0.485
+
+
 def test_invalid_execution_identifier_is_discarded_while_spend_is_rounded_up(store, monkeypatch):
     monkeypatch.setenv("CLOUD_RUN_EXECUTION", "unexpected/value")
     key = reserve(store)

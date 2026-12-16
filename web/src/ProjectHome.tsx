@@ -34,7 +34,7 @@ function DropArea({role, files, disabled, update, reading, maxMiB}: {
       update(result.files)
       notify(result.notice)
     } catch {
-      notify('Could not read the selection. Try choosing the PDFs directly.')
+      notify('Could not read every entry. Nothing was added. Try choosing the folder or PDFs directly.')
     } finally {
       reading(false)
       setBusy(false)
@@ -220,7 +220,7 @@ export function ProjectHome(listing:Listing) {
     </div></header>
     <main>
       {shared && <p className="ph-disclosure"><Users size={17}/><span>
-        <strong>Public or fictional documents only.</strong> Anyone with the password can view files and edit drafts.
+        <strong>Shared workspace.</strong> Anyone with the password can open files and edit drafts. Upload only documents cleared for this audience.
       </span></p>}
       <ProjectLinks {...listing} busy={busy}/>
       <div className="ph-heading">

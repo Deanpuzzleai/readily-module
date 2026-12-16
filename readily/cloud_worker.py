@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
-from .cloud_store import OPENAI_MIN_USD, Publisher, clients, timestamp
+from .cloud_store import OPENAI_MIN_USD, Publisher, clients, timestamp, upload_time
 from .project_store import SCHEMA, connect, status
 from .project_worker import InputError, process
 from .reuse import remember_completed
@@ -79,13 +79,14 @@ def run(workspace, key, root):
                         str(folder / (file.id + ".pdf"))
                     )
                     db.execute(
-                        "INSERT INTO files(id,role,name,sha,size) VALUES(?,?,?,?,?)",
+                        "INSERT INTO files(id,role,name,sha,size,uploaded_at) VALUES(?,?,?,?,?,?)",
                         (
                             file.id,
                             data["role"],
                             data["name"],
                             data["sha"],
                             data["size"],
+                            upload_time(file),
                         ),
                     )
                     publisher.progress(dict(state, done=index + 1, total=len(files)))

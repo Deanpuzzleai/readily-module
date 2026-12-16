@@ -201,6 +201,26 @@ test('drop drains every directory batch, nested PDFs and loose files', async ()=
   assert.deepEqual(await droppedFiles(data),[policy,guide,loose])
 })
 
+test('large flat and nested folder drops select every unique PDF including repeated names', async ()=>{
+  const input=Array.from({length:373},(_,i)=>pdf('Section '+(i%50),String(i)))
+  const entries=input.map(f=>({isFile:true,file:(cb:Function)=>cb(f)}))
+  const folder=(children:unknown[])=>({createReader:()=>({
+    readEntries:(cb:Function)=>cb(children.splice(0,100)),
+  })})
+  for(const root of [folder([...entries]),folder([folder(entries.slice(0,100)),folder([folder(entries.slice(100))])])]){
+    const data={items:[{kind:'file',webkitGetAsEntry:()=>root}]} as unknown as DataTransfer
+    const selected=await collectFiles([],await droppedFiles(data),30)
+    assert.deepEqual(selected.files,input)
+    assert.equal(selected.notice,'')
+  }
+})
+
+test('an unreadable drag entry never silently produces a partial selection', async ()=>{
+  const items=[{kind:'file',getAsFile:()=>policy},{kind:'file',getAsFile:()=>null}]
+  await assert.rejects(droppedFiles({items} as unknown as DataTransfer))
+  assert.deepEqual(await droppedFiles({files:[policy]} as unknown as DataTransfer),[policy])
+})
+
 test('cloud intake respects the request size limit and keeps filenames out of URL logs', async t=>{
   const original = globalThis.fetch
   t.after(()=>{globalThis.fetch=original})
@@ -219,6 +239,29 @@ test('cloud intake respects the request size limit and keeps filenames out of UR
   }
   await uploadProject('Cloud',docs,new AbortController().signal,()=>{})
   assert.deepEqual(names,['Région #1.pdf',guide.name])
+})
+
+test('retrying a transient cloud upload reuses the same token and reports progress once',async t=>{
+  const tokens:string[]=[]
+  const progress:number[]=[]
+  let starts=0
+  t.mock.method(globalThis,'fetch',async (path:string,init:RequestInit)=>{
+    if (init.method==='PUT') {
+      const token=new Headers(init.headers).get('X-Readily-Upload')!
+      assert.match(token,/^[a-f0-9]{32}$/)
+      tokens.push(token)
+      if (tokens.length===1) throw new TypeError('connection dropped')
+      if (tokens.length===2) return new Response(null,{status:503})
+    }
+    if (path.endsWith('/start')) starts++
+    return Response.json({id:'new',cloud:true})
+  })
+  const docs={...emptyFiles,policy:[policy]}
+  await uploadProject('Cloud',docs,new AbortController().signal,n=>progress.push(n))
+  assert.equal(tokens.length,3)
+  assert.equal(new Set(tokens).size,1)
+  assert.deepEqual(progress,[1])
+  assert.equal(starts,1)
 })
 
 test('bounded parallel uploads complete before starting and failed drafts are discarded',async t=>{

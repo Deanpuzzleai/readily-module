@@ -82,7 +82,7 @@ def _usage(model, usage, count, maximum):
 
 class OpenAIReview:
     sdk_review = True
-    review_workers = 4
+    review_workers = 8
 
     def __init__(self, vertex, key, *, client=None):
         if (

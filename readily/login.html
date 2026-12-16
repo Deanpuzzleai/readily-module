@@ -20,7 +20,8 @@
       background:white; border:1px solid #dce8e4; border-radius:20px;
       box-shadow:0 20px 56px -14px #193c3621,0 3px 8px #193c3606
     }
-    .brand { display:flex; align-items:center; gap:9px; font-weight:750; color:#0e322f; font-size:24px; letter-spacing:-1px }
+    .brand { position:relative; width:151px; height:42px; overflow:hidden; mix-blend-mode:multiply }
+    .brand img { position:absolute; width:210px; height:auto; top:-6px; left:-13px }
     h1 { margin:32px 0 8px; color:#0f312f; font-size:clamp(24px,5.5vw,27px); line-height:1.2; letter-spacing:-.8px }
     p { margin:0; color:#516775; font-size:14px }
     label { display:block; font-size:14px; font-weight:620; margin:26px 0 8px }
@@ -43,8 +44,7 @@
 <body>
   <main>
     <div class="brand">
-      <img src="/mark.svg" width="36" height="36" alt="">
-      Readily
+      <img src="/readily.png" width="247" height="66" alt="Readily">
     </div>
     <h1>Open your workspace</h1>
     <p>Enter the shared password to review policies, find citations and manage follow-up actions.</p>

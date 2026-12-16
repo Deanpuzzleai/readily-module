@@ -138,7 +138,7 @@ def protect(app, store: cloud_store.Workspace, secret: str):
                 or request.headers.get("sec-fetch-site", "same-origin") != "same-origin"
             ):
                 return JSONResponse({"detail": "Same-origin request required."}, status_code=403)
-        if path == "/mark.svg" and method in {"GET", "HEAD"}:
+        if path in {"/mark.svg", "/readily.png"} and method in {"GET", "HEAD"}:
             return await call_next(request)
         if path == "/auth/login" and method == "POST":
             raw = await _password(request)

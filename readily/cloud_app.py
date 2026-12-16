@@ -152,14 +152,26 @@ def router(store, submit=launch):
             store.create, await body_text(request, "name", 1, 100), assisted and limit > 0, openai
         )
 
+    @api.get("/{key}/files")
+    def files(key: str):
+        return {"files": store.files(key)}
+
+    @api.get("/{key}/files/{doc}")
+    def original(key: str, doc: str):
+        with store.index(key) as folder, connect(folder) as db:
+            return pdf_response(db, doc, lambda: store.pdf(key, doc), library=True)
+
     @api.put("/{key}/files", status_code=201)
     async def upload(key: str, role: str, request: Request):
         name = unquote(request.headers.get("x-readily-file", ""))
         validate_upload(role, name, request)
+        upload_id = request.headers.get("x-readily-upload")
+        if upload_id is not None and not re.fullmatch(r"[a-f0-9]{32}", upload_id):
+            raise HTTPException(400, "Invalid upload identifier.")
         raw = await read_limited(request, 30 * 1024**2)
         if b"%PDF-" not in raw[:1024]:
             raise HTTPException(400, "The file does not contain a PDF header.")
-        return await run_in_threadpool(store.add_file, key, role, name, raw)
+        return await run_in_threadpool(store.add_file, key, role, name, raw, upload_id)
 
     @api.delete("/{key}", status_code=204)
     def discard(key: str):

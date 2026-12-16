@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import threading
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -43,7 +44,7 @@ def index(tmp_path):
                 eligible=eligible,
             )
             db.execute(
-                "INSERT INTO files VALUES(?,?,?,?,?,?)",
+                "INSERT INTO files(id,role,name,sha,size,meta) VALUES(?,?,?,?,?,?)",
                 (doc, "policy", doc, doc, 0, encode(meta)),
             )
             db.execute("INSERT INTO pages VALUES(?,?,?)", (doc, 1, text))
@@ -151,6 +152,35 @@ def test_previews_are_navigation_only_until_read(index):
     )[2]
     reply = json.loads(session.call("read_context", encode(dict(passage_id=1))))
     assert reply["passages"][0][-1] == [[1, OTHER]]
+
+
+def test_microbatch_isolates_attribution_and_reopens_ambiguous_guides(index):
+    from readily.assisted import _joint_selection
+
+    source = [dict(id="rule", document="guide", page=1, quote=Q)]
+    left = dict(ITEM, source=source)
+    right = dict(question=OTHER, checks=[dict(id="second", text=OTHER)], source=source)
+    a, b = start(index).pool[0], agent.materialize(index, f"outside.1.0.{len(OTHER)}")
+    plans = [(dict(pages=[], fallback=[]), ([a, b], False, [])) for _ in range(2)]
+    output = dict(passages=[link(1, context=(2,)), link(2, direct=(2,))], unlinked=[], concerns=[])
+    client = SimpleNamespace(investigate=lambda case: case.answer(output))
+
+    one, two = _joint_selection(index, client, [left, right], plans)
+    assert [e["quote"] for e in one[0]] == [PAGE]
+    assert one[0][0]["directChecks"] == ["first"]
+    assert all(e["checks"] == ["second"] for e in two[0])
+    assert two[0][0]["directChecks"] == [] and two[0][1]["directChecks"] == ["second"]
+    assert one[1]["groupSize"] == 2
+
+    output["concerns"] = decision()["concerns"]
+    assert _joint_selection(index, client, [left, right], plans) is None
+    output.update(passages=[link(1)], unlinked=[2], concerns=[])
+    assert _joint_selection(index, client, [left, right], plans) is None
+    client.investigate = Mock()
+    plans[0][1][0].pop()
+    plans[1][1][0].pop(0)
+    assert _joint_selection(index, client, [left, right], plans) is None
+    client.investigate.assert_not_called()
 
 
 @pytest.mark.parametrize("outage", [True, False])
@@ -275,17 +305,55 @@ def test_only_adjacent_fragments_can_rejoin_and_still_match_source(index, gap):
         verify(index, dict(ITEM, evidence=rows))
 
 
-@pytest.mark.parametrize("tool_limit", [1, 4])
+def test_sibling_ids_are_unobservable_and_only_one_correction_can_run(index, monkeypatch):
+    monkeypatch.setenv("READILY_PARALLEL_TOOLS", "1")
+    session = start(index)
+    search = ("search", encode(dict(phrase="offshore", within=0)))
+    unseen = ("read_context", encode(dict(passage_id=2)))
+    replies = asyncio.run(session.turn([search, unseen, search, search]))
+    result, failure, duplicate, excess = map(json.loads, replies)
+    assert result["passages"][0][0] == 2
+    assert "1 to 1" in failure["error"] and "Correct" in failure["action"]
+    assert not duplicate["passages"] and "skipped" in excess["note"]
+    assert {json.loads(r)["remaining"] for r in replies} == {agent.MAX_CALLS - 3}
+    assert len(session.steps) == 3 and not session.answer(decision())["valid"]
+    correction = ("read_context", encode(dict(passage_id=99)))
+    failure, excess = map(json.loads, asyncio.run(session.turn([correction, search])))
+    assert "Finish" in failure["action"] and "skipped" in excess["note"]
+    assert len(session.steps) == 4 and session.remaining == 0 and session.steps[-1]["retry"]
+
+
+@pytest.mark.parametrize("tool_limit,parallel", [(1, False), (4, True)])
 def test_real_sdk_runner_performs_two_model_turns_against_fake_transport(
-    index, monkeypatch, tool_limit
+    index, monkeypatch, tool_limit, parallel
 ):
+    from readily import agent_tools
+
     monkeypatch.setattr(agent, "MAX_CALLS", tool_limit)
+    index.execute("UPDATE pages SET text=? WHERE doc='main'", (PAGE + " " + OTHER,))
+    index.commit()
+    monkeypatch.setenv("READILY_PARALLEL_TOOLS", str(int(not parallel)))
+    control = start(index)
+    monkeypatch.setenv("READILY_PARALLEL_TOOLS", str(int(parallel)))
+    assert control.key != start(index).key
+    if parallel:
+        # Two calls must run on independent connections before either can return.
+        barrier = threading.Barrier(2, timeout=3)
+        for name in agent.TOOLS:
+
+            def read(db, pool, fn=getattr(agent_tools, name), **params):
+                assert db is not index and len(pool) == 1
+                barrier.wait()
+                return fn(db, pool, **params)
+
+            monkeypatch.setattr(agent_tools, name, read)
     sent = []
 
     def model(request):
         body = json.loads(request.content)
         sent.append(body)
         assert body["store"] is False and body["model"] == ASTRA
+        assert body.get("parallel_tool_calls", False) is parallel
         expected = [] if len(sent) > tool_limit else ["read_context", "search"]
         assert sorted(t["name"] for t in body.get("tools", [])) == expected
         if len(sent) == 1:
@@ -306,6 +374,17 @@ def test_real_sdk_runner_performs_two_model_turns_against_fake_transport(
                 status="completed",
                 content=[dict(type="output_text", annotations=[], text=encode(decision()))],
             )
+        output = [item]
+        if parallel and len(sent) == 1:
+            output.append(
+                dict(
+                    item,
+                    id="fc_2",
+                    call_id="call_2",
+                    name="read_context",
+                    arguments=encode(dict(passage_id=1)),
+                )
+            )
         return httpx.Response(
             200,
             json=dict(
@@ -315,7 +394,7 @@ def test_real_sdk_runner_performs_two_model_turns_against_fake_transport(
                 model=ASTRA,
                 status="completed",
                 tools=[],
-                output=[item],
+                output=output,
                 tool_choice="auto",
                 parallel_tool_calls=True,
                 usage=dict(
@@ -333,6 +412,28 @@ def test_real_sdk_runner_performs_two_model_turns_against_fake_transport(
     output = asyncio.run(agent._run(session, "test", budget, transport=httpx.MockTransport(model)))
     assert len(sent) == 2 and budget.stats()["calls"] == {"investigate": 2}
     assert budget.reserved == 0 and output["valid"]
+    if parallel:
+        assert [s["group"] for s in session.steps] == [1, 1]
+        assert [entry["document"] for entry in session.pool] == ["main", "outside", "main"]
+        results = {
+            entry["call_id"]: json.loads(entry["output"])
+            for entry in sent[-1]["input"]
+            if entry.get("type") == "function_call_output"
+        }
+        assert results["call_1"]["passages"][0][0] == 2
+        assert results["call_2"]["passages"][0][0] == 3
+        assert {r["remaining"] for r in results.values()} == {2}
+        # Replaying a batch must bind the same coordinates to distinct local checks.
+        item = dict(ITEM, checks=[dict(id=key, text=key) for key in ("east", "west")])
+        replay = start(index, item)
+        selection = dict(passages=[link(3, direct=[2]), link(2)], unlinked=[], concerns=[])
+        result = dict(output, output=selection)
+        rows, _ = replay.finish(result, dict(pages=[], rejected=[]))
+        assert [(r["document"], r["checks"]) for r in rows] == [
+            ("main", ["west"]),
+            ("outside", ["east"]),
+        ]
+        verify(index, dict(item, evidence=rows))
     rows, flags = session.finish(output, dict(pages=[], rejected=[]))
     assert len(flags) == 1 and len(rows) == 2
     verify(index, dict(ITEM, evidence=rows))

@@ -97,6 +97,25 @@ async def test_upload_bytes_file_count_and_project_limits(api, monkeypatch):
     assert len(list(root.rglob("*.pdf"))) == 2 and not list(root.rglob("*.part"))
 
 
+async def test_file_inventory_tracks_same_names_in_separate_folders_and_legacy_projects(api):
+    client, root, _ = api
+    url, other = await create(client), await create(client)
+    for data in (PDF, PDF + b"v2"):
+        assert (await put(client, url, data=data)).status_code == 201
+    rows = (await client.get(url + "/files")).json()["files"]
+    assert len({r["id"] for r in rows}) == 2
+    assert {r["size"] for r in rows} == {len(PDF), len(PDF) + 2}
+    for row in rows:
+        assert row["name"] == "Review.PDF" and row["role"] == "policy"
+        assert row["uploadedAt"].endswith("+00:00") and row["eligible"] is None
+        assert "sha" not in row and "meta" not in row
+    assert (await client.get(other + "/files")).json() == {"files": []}
+    with connect(root / url.split("/")[-1]) as db:
+        db.execute("ALTER TABLE files DROP COLUMN uploaded_at")
+    assert all(r["uploadedAt"] is None for r in (await client.get(url + "/files")).json()["files"])
+    assert (await put(client, url, role="guide")).status_code == 201
+
+
 async def test_draft_discard_and_duplicate_detection_are_project_local(api):
     client, root, submitted = api
     first, second = await create(client), await create(client)
@@ -191,6 +210,7 @@ async def test_original_requires_eligibility_and_hash_and_respects_redaction(api
         db.execute("INSERT INTO pages(doc,page,text) VALUES(?,1,'<redacted>')", (doc,))
         for eligible, restricted, code in (
             (False, False, 404),
+            (False, True, 404),
             (True, True, 200),
             (True, False, 409),
         ):
@@ -201,10 +221,21 @@ async def test_original_requires_eligibility_and_hash_and_respects_redaction(api
                     "UPDATE files SET meta=?",
                     (encode(dict(eligible=eligible, restricted=restricted)),),
                 )
+            row = (await client.get(url + "/files")).json()["files"][0]
+            assert (row["eligible"], row["restricted"]) == (eligible, restricted)
             response = await client.get(route + "/pdf")
             assert response.status_code == code
-            if restricted:
+            library = await client.get(f"{url}/files/{doc}")
+            if not eligible and not restricted:
+                assert (
+                    library.content == PDF
+                    and "Review.PDF" in library.headers["content-disposition"]
+                )
+            else:
+                assert library.status_code == code
+            if restricted and eligible:
                 assert "&lt;redacted&gt;" in response.text and PDF not in response.content
+                assert library.content == response.content
             if not eligible:
                 assert (await client.get(route + "/pages/1")).status_code == 404
 

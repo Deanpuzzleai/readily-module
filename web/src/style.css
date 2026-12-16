@@ -59,8 +59,8 @@ header { background: white; border-bottom: 1px solid var(--line) }
 .nav, main { width: min(1550px, 95%); margin-inline: auto }
 .nav, .logo, .crumb, .nav-actions, .section-head { display: flex; align-items: center }
 .nav { height: var(--bar); gap: 12px }
-.logo { flex: none; font-weight: 745; font-size: 23px; line-height: 1; letter-spacing: -1px; gap: 8px; color: #0e322f }
-.logo img { display: block; width: 34px; aspect-ratio: 1 }
+.logo { position: relative; flex: none; width: 128px; height: 36px; overflow: hidden; mix-blend-mode: multiply }
+.logo img { position: absolute; top: -5px; left: -11px; width: 178px; max-width: none; height: auto }
 .crumb { color: var(--muted); gap: 10px; margin-left: 12px; border-left: 1px solid var(--line); height: 24px; padding-left: 24px; font-size: 13px }
 .nav-actions { margin-left: auto; gap: 24px }
 main { display: grid; grid-template-columns: .96fr 1.04fr; align-items: start; gap: clamp(18px, 2vw, 32px); padding: var(--top) 0 var(--bottom) }
@@ -128,8 +128,6 @@ dialog h3 { font-size: 14px; margin-top: 20px }
 }
 @media (max-width: 620px) {
   :root { --pad: 16px }
-  .logo { font-size: 21px; gap: 7px }
-  .logo img { width: 30px }
   .nav-actions { gap: 12px }
   textarea, select, .search input { font-size: 16px }
   .outline { padding: 0 10px; font-size: 12px; height: 35px }
