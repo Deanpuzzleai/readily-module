@@ -1,7 +1,9 @@
 """Bounded, local policy reads. All returned coordinates point into the original page."""
 
 import re
+from collections import Counter
 from itertools import zip_longest
+from math import log
 
 from .passages import _HEADER
 from .project_index import (
@@ -11,6 +13,27 @@ from .project_index import (
     match_terms,
     page,
 )
+
+
+def previews(item, ranked, hidden):
+    """Select short verbatim search hints. Only opened passages get citation IDs."""
+    if not hidden:
+        return []
+    query = item["question"] + " " + " ".join(c["text"] for c in item["checks"])
+    freq = Counter(w for row in ranked for w in set(match_terms(row["quote"])))
+    weights = {w: 1 + log((len(ranked) + 1) / (freq[w] + 1)) for w in match_terms(query)}
+
+    def fragment(text):
+        words = text.split()
+        windows = (" ".join(words[i : i + 23])[:155] for i in range(0, max(1, len(words) - 17), 6))
+        return max(
+            windows,
+            key=lambda s: sum(weights.get(w, 0) for w in sorted(set(match_terms(s)))),
+        )
+
+    return [
+        [number, row["code"], row["page"], fragment(row["quote"])] for number, row in hidden.items()
+    ]
 
 
 def _observed(pool, number):

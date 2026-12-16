@@ -154,6 +154,63 @@ def test_previews_are_navigation_only_until_read(index):
     assert reply["passages"][0][-1] == [[1, OTHER]]
 
 
+def ranked_passages(index):
+    lines = [f"Department {i} sends a notice. " + PAGE for i in range(14)]
+    text = "\n".join(lines)
+    index.execute("UPDATE pages SET text=? WHERE doc='main'", (text,))
+    index.commit()
+    return [
+        agent.materialize(index, f"main.1.{text.index(line)}.{text.index(line) + len(line)}")
+        for line in lines
+    ]
+
+
+def test_only_opened_previews_can_be_cited_and_replayed(index):
+    ranked = ranked_passages(index)
+    case = agent.Investigation(index, ITEM, ranked)
+    packet = json.loads(case.payload)
+    assert len(packet["passages"]) == 6
+    assert len(packet["previews"]) == 8
+    ids = [row[0] for row in packet["previews"]]
+    assert all(
+        row[3] in entry["quote"] for row, entry in zip(packet["previews"], ranked[6:], strict=True)
+    )
+    for n in (7, ids[0]):
+        answer = case.answer(dict(passages=[link(n)], unlinked=[], concerns=[]))
+        assert not answer["valid"] and "passage_id" in answer["errors"]
+
+    calls = [
+        ("open_passages", encode(dict(previews=group))) for group in (ids[:6], ids[5:], [ids[0]])
+    ]
+    replies = list(map(json.loads, asyncio.run(case.turn(calls))))
+    assert [[r[0] for r in o["passages"]] for o in replies] == [
+        list(range(7, 13)),
+        [13, 14],
+        [],
+    ]
+    assert [e["id"] for e in case.pool] == [e["id"] for e in ranked]
+    answer = case.answer(dict(passages=[link(7), link(14)], unlinked=[], concerns=[]))
+    assert answer["valid"]
+    replay = agent.Investigation(index, ITEM, ranked)
+    trace = dict(pages=[], rejected=[])
+    evidence, _ = replay.finish(answer, trace)
+    assert [e["start"] for e in evidence] == [ranked[6]["start"], ranked[13]["start"]]
+    assert trace["previewCount"] == 8 and len(trace["presented"]) == 14
+    verify(index, dict(ITEM, evidence=evidence))
+
+
+@pytest.mark.parametrize("numbers", [[], [1], [101, 999], list(range(101, 108))])
+def test_open_requires_local_preview_ids_and_allows_one_correction(index, numbers):
+    ranked = ranked_passages(index)
+    case = agent.Investigation(index, ITEM, ranked)
+    error = json.loads(case.call("open_passages", encode(dict(previews=numbers))))
+    assert "error" in error and case.retry and len(case.pool) == 6
+    opened = json.loads(case.call("open_passages", encode(dict(previews=[101]))))
+    assert opened["passages"][0][0] == 7 and not case.retry
+    assert case.pool[-1]["id"] == ranked[6]["id"]
+    assert agent.Investigation(index, ITEM, ranked[:7]).key != case.key
+
+
 def test_microbatch_isolates_attribution_and_reopens_ambiguous_guides(index):
     from readily.assisted import _joint_selection
 
@@ -194,7 +251,7 @@ def test_hosted_investigation_preserves_initial_expansion_and_degrades_safely(in
             return dict(alternative="borrower notification", competing="mail delays")
 
         def investigate(self, case):
-            assert 1 <= len(case.pool) <= 32
+            assert 1 <= len(case.pool) <= 6
             if outage:
                 raise RuntimeError("private provider error")
             return case.answer(dict(passages=[link(1)], unlinked=[], concerns=[]))
@@ -340,7 +397,7 @@ def test_real_sdk_runner_performs_two_model_turns_against_fake_transport(
     if parallel:
         # Two calls must run on independent connections before either can return.
         barrier = threading.Barrier(2, timeout=3)
-        for name in agent.TOOLS:
+        for name in ("search", "read_context"):
 
             def read(db, pool, fn=getattr(agent_tools, name), **params):
                 assert db is not index and len(pool) == 1
@@ -355,8 +412,9 @@ def test_real_sdk_runner_performs_two_model_turns_against_fake_transport(
         sent.append(body)
         assert body["store"] is False and body["model"] == ASTRA
         assert body.get("parallel_tool_calls", False) is parallel
-        expected = [] if len(sent) > tool_limit else ["read_context", "search"]
-        assert sorted(t["name"] for t in body.get("tools", [])) == expected
+        assert sorted(t["name"] for t in body["tools"]) == sorted(agent.TOOLS)
+        assert body["tools"] == sent[0]["tools"]
+        assert (body.get("tool_choice") == "none") == (len(sent) > tool_limit)
         if len(sent) == 1:
             item = dict(
                 id="fc_1",
@@ -415,7 +473,11 @@ def test_real_sdk_runner_performs_two_model_turns_against_fake_transport(
     assert budget.reserved == 0 and output["valid"]
     if parallel:
         assert [s["group"] for s in session.steps] == [1, 1]
-        assert [entry["document"] for entry in session.pool] == ["main", "outside", "main"]
+        assert [entry["document"] for entry in session.pool] == [
+            "main",
+            "outside",
+            "main",
+        ]
         results = {
             entry["call_id"]: json.loads(entry["output"])
             for entry in sent[-1]["input"]

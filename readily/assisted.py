@@ -707,7 +707,9 @@ def _retrieve(db, item, ai, vectors, ranker, ranges, trace, sdk):
             notes.append("Reranking was unavailable.")
     # Bounded context, retaining exact offsets and full contiguous passages.
     chosen, size = _reading_window(pool, MAX_PRESENT, trace["budget"]["characters"])
-    trace["presented"] = [e["id"] for e in chosen]
+    # The SDK records full passages as they become available, separately from previews.
+    if not sdk:
+        trace["presented"] = [e["id"] for e in chosen]
     trace["budget"]["usedCharacters"] = size
     return chosen, follow, notes
 
@@ -716,7 +718,14 @@ def _review(db, item, ai, trace, chosen, follow, notes, shared):
     citations = []
     flags = []
     if chosen and getattr(ai, "sdk_review", False) is True:
-        from .agent_review import MAX_CALLS, MAX_TOOL_CHARS, VERSION, Investigation
+        from .agent_review import (
+            INITIAL_PASSAGES,
+            MAX_CALLS,
+            MAX_OPEN_CHARS,
+            MAX_TOOL_CHARS,
+            VERSION,
+            Investigation,
+        )
 
         trace.update(
             runtime="agents_sdk",
@@ -727,7 +736,12 @@ def _review(db, item, ai, trace, chosen, follow, notes, shared):
                 embedding=EMBEDDING,
             ),
         )
-        trace["budget"].update(toolCalls=MAX_CALLS, toolCharacters=MAX_TOOL_CHARS)
+        trace["budget"].update(
+            initialPassages=INITIAL_PASSAGES,
+            toolCalls=MAX_CALLS,
+            toolCharacters=MAX_TOOL_CHARS,
+            openCharacters=MAX_OPEN_CHARS,
+        )
         if shared is not None:
             citations, observations = shared
             trace.update(observations)
@@ -738,6 +752,7 @@ def _review(db, item, ai, trace, chosen, follow, notes, shared):
                 result = ai.investigate(case)
                 citations, flags = case.finish(result, trace)
             except (ValueError, RuntimeError):
+                trace["presented"] = [e["id"] for e in case.pool]
                 trace["agentTools"] = case.steps
                 trace["fallback"].append("investigate")
                 raise

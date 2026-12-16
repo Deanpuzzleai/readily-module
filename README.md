@@ -46,14 +46,36 @@ flowchart TD
     J -->|Review items| D
 ```
 
-Cloud projects use Vertex AI embeddings and Gemini when AI assistance is enabled. The optional OpenAI workflow uses GPT-6.2 Sol for search expansion and GPT-6.3 Astra for obligation extraction and evidence review. Eight workers investigate independent items and publish them in source order. An agent can search for missing material, read adjacent text or finish. Up to three independent reads can run together within a turn. The server reconstructs citations from source offsets. If AI evidence selection fails, Readily flags the item for manual review. Reviewers can also choose text search when creating a project.
+Cloud projects use Vertex AI embeddings and Gemini when AI assistance is enabled. The optional OpenAI workflow uses GPT-6.2 Sol for search expansion and GPT-6.3 Astra for obligation extraction and evidence review. Eight workers investigate independent items and publish them in source order.
 
-## Evidence benchmark
+Astra starts with up to six full passages and short previews of the remaining shortlist. It can open up to six previews together, search for missing material or read adjacent text. Up to three independent calls can run together. The agent keeps prior observations and stable tool definitions for prompt caching. The worker enforces the call limit and reconstructs citations from the original page. A preview alone cannot support a citation. If AI evidence selection fails, Readily flags the item for manual review. Reviewers can also choose text search when creating a project.
+
+## Progressive reading evaluation
+
+| Comparison | Method |
+| --- | --- |
+| Evidence | Two questions and eight guide duties with frozen retrieval rankings. Tool results were restricted to previously shared excerpts for each item. Four local workers used the live Astra API. |
+| Quality | Two independent AI reviewers ranked anonymized evidence for coverage, attribution, relevance and exceptions. Each comparison used one run per item. No expert labels were available. |
+| Cost | Estimated Astra investigation charges only. The stable-tools comparison reuses unchanged requests and substitutes matched final calls on the five tasks that exhausted their tool allowance. |
+
+| Initial reading strategy | Total input tokens | Model calls | Verified quotes | Concerns | Cost |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Up to 32 full passages | 216,769 | 25 | 59 | 4 | $1.57 |
+| Same passages, stable tools | 217,339 | 25 | 57 | 4 | $1.16 |
+| **Six full passages, previews and stable tools** | **124,103** | **27** | **50** | **4** | **$0.74** |
+| Five full passages, previews and stable tools | 140,181 | 30 | 46 | 3 | $0.75 |
+
+| Six-passage preference, wins / ties / losses | Reviewer 1 | Reviewer 2 |
+| --- | ---: | ---: |
+| Compared with up to 32 full passages | 5 / 2 / 3 | 5 / 2 / 3 |
+| Compared with five full passages | 3 / 6 / 1 | 3 / 5 / 2 |
+
+## Reference evidence benchmark
 
 | Experiment | Setup |
 | --- | --- |
 | Sample | Six form questions and four previously extracted guide items from one policy collection. Code was frozen before sampling. Known prior direct comparisons were excluded. |
-| Readily | Agents SDK reference run with serial tool calls, live APIs, fresh retrieval and an existing index of 6,512 policy vectors |
+| Readily | Earlier Agents SDK reference run with serial tool calls, full shortlist, live APIs, fresh retrieval and an existing index of 6,512 policy vectors |
 | Direct Codex | Independent sessions searched the original PDFs with the same tasks and regulatory context. Tools and reading budgets differed. |
 | AI judges | Three separate Codex reviewers scored anonymized lists in shuffled order. Each saw the task, regulatory context, quotations and page references. Method, cost and evidence labels were hidden. |
 | Scoring | Sum the four rubric scores, average across judges, then weight each task equally. Verify quotations separately against the cited pages. |
@@ -80,7 +102,7 @@ Cloud projects use Vertex AI embeddings and Gemini when AI assistance is enabled
 
 | Evaluation | Setup |
 | --- | --- |
-| Evidence | Two form items and eight previously extracted guide duties from four pairs. Identical tasks, index and ranker. Fresh search expansion and evidence selection in each run. |
+| Evidence | Two form items and eight previously extracted guide duties from four pairs. Identical tasks, index and ranker. Each run used the full shortlist, fresh search expansion and evidence selection. |
 | Assessment | Three blind AI judges per comparison, independently shuffled per item. Same rubric as above. Scores are comparable within a panel. No expert gold labels. |
 | Timing and cost | One local run per variant with live APIs. Wall time for ten investigations excludes ingestion and document extraction. Prices are estimated from metered usage. Cache hits and service load varied. |
 

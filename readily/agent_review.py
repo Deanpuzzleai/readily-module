@@ -11,7 +11,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
-from .agent_tools import _units
+from .agent_tools import _units, previews
 from .assisted import compact, compare, comparison_payload
 from .openai_review import ASTRA
 from .policy_spans import passage
@@ -22,6 +22,11 @@ from .vertex import SYSTEM
 MAX_CALLS = 6
 MAX_TOOL_CHARS = 3200
 MAX_PARALLEL = 3
+INITIAL_PASSAGES = 6
+MAX_OPEN = 6
+MAX_OPEN_CHARS = 12000
+# Passage IDs start at 1 and at most six results can be added per tool call.
+FIRST_PREVIEW = 101
 PARALLEL_HINT = (
     f"Request up to {MAX_PARALLEL} independent calls together using only IDs already "
     "observed. Submit a correction alone."
@@ -51,6 +56,9 @@ under overlapping circumstances. Compare a selected ID with another selected
 ID, a negative regulation ID or 0 for the requirement. Copy term and counterpart
 exactly from the selected ranges or source, 2-20 consecutive words each.
 Leave concerns empty when uncertain.
+
+Previews [number, code, page, fragment] are only search hints. Use open_passages
+to inspect promising previews together. Only returned numbered passages are citable.
 """
 )
 
@@ -94,6 +102,10 @@ class Context(Strict):
     passage_id: int
 
 
+class Open(Strict):
+    previews: list[int]
+
+
 TOOLS = {
     "search": (
         Search,
@@ -105,6 +117,10 @@ TOOLS = {
         "Read nearby policy text around a passage ID, including list "
         "items, qualifications and continuations across pages.",
     ),
+    "open_passages": (
+        Open,
+        "Open up to six preview numbers together to inspect and cite full passages.",
+    ),
 }
 VERSION = sha256(
     encode(
@@ -115,6 +131,9 @@ VERSION = sha256(
             [(name, cls.model_json_schema(), desc) for name, (cls, desc) in TOOLS.items()],
             MAX_CALLS,
             MAX_TOOL_CHARS,
+            INITIAL_PASSAGES,
+            MAX_OPEN,
+            MAX_OPEN_CHARS,
             PARALLEL_HINT,
         ]
     ).encode()
@@ -256,7 +275,7 @@ def resolve(item, pool, output):
     return selected, flags, errors
 
 
-def _lookup(db, pool, name, raw):
+def _lookup(db, pool, hidden, name, raw):
     """Do not mutate the pool until all sibling calls have read the same IDs."""
     from .agent_tools import read_context, search
 
@@ -266,6 +285,11 @@ def _lookup(db, pool, name, raw):
         require_safe_text(raw)
         params = TOOLS[name][0].model_validate_json(raw).model_dump()
         step["fingerprint"] = sha256(encode(params).encode()).hexdigest()[:20]
+        if name == "open_passages":
+            numbers = list(dict.fromkeys(params["previews"]))
+            if not 1 <= len(numbers) <= MAX_OPEN or any(n not in hidden for n in numbers):
+                return step, [], "Choose one to six listed preview numbers."
+            return step, [hidden[n]["id"] for n in numbers], None
         error = f"Use a passage ID from 1 to {len(pool)}."
         if name == "search":
             error += " Use 0 for project search and a phrase of 3–180 characters."
@@ -278,11 +302,11 @@ def _lookup(db, pool, name, raw):
     return step, [], error
 
 
-def _read_only(uri, pool, name, raw):
+def _read_only(uri, pool, hidden, name, raw):
     try:
         with closing(sqlite3.connect(uri, uri=True)) as db:
             db.row_factory = sqlite3.Row
-            return _lookup(db, pool, name, raw)
+            return _lookup(db, pool, hidden, name, raw)
     except sqlite3.OperationalError:
         return dict(name=name, ids=[]), [], "The policy index was unavailable."
 
@@ -293,7 +317,9 @@ class Investigation:
     def __init__(self, db, item, chosen, *, gaps=()):
         self.db = db
         self.item = item
-        self.pool = _join_fragments(db, chosen)
+        ranked = _join_fragments(db, chosen)
+        self.pool = ranked[:INITIAL_PASSAGES]
+        self.hidden = dict(enumerate(ranked[INITIAL_PASSAGES:], FIRST_PREVIEW))
         self.steps = []
         self.parallel = os.getenv("READILY_PARALLEL_TOOLS", "1") == "1"
         self.retry = False
@@ -302,10 +328,11 @@ class Investigation:
         if gaps:
             packet["unavailable"] = sorted(set(gaps))
         packet["passages"] = [[i, *_numbered(db, e)] for i, e in enumerate(self.pool, 1)]
+        packet["previews"] = previews(item, ranked, self.hidden)
         self.payload = encode(packet)
         require_safe_text(self.payload)
         self.key = sha256(
-            encode([VERSION, self.parallel, self.payload, [e["id"] for e in self.pool]]).encode()
+            encode([VERSION, self.parallel, self.payload, [e["id"] for e in ranked]]).encode()
         ).hexdigest()
 
     @property
@@ -320,7 +347,7 @@ class Investigation:
     def call(self, name, raw):
         if not self.remaining:
             return encode(dict(remaining=0, error="Tool limit reached. Finish now."))
-        return self._merge([_lookup(self.db, self.pool, name, raw)])[0]
+        return self._merge([_lookup(self.db, self.pool, self.hidden, name, raw)])[0]
 
     async def turn(self, calls):
         limit = MAX_PARALLEL if self.parallel and not self.retry else 1
@@ -331,10 +358,10 @@ class Investigation:
         if len(accepted) > 1 and path and not self.db.in_transaction:
             uri = Path(path).as_uri() + "?mode=ro"
             reads = await asyncio.gather(
-                *(asyncio.to_thread(_read_only, uri, pool, *call) for call in accepted)
+                *(asyncio.to_thread(_read_only, uri, pool, self.hidden, *call) for call in accepted)
             )
         else:
-            reads = [_lookup(self.db, pool, *call) for call in accepted]
+            reads = [_lookup(self.db, pool, self.hidden, *call) for call in accepted]
         replies = self._merge(reads) if reads else []
         skipped = encode(dict(remaining=self.remaining, note="Call skipped at the turn limit."))
         return replies + [skipped] * (len(calls) - len(accepted))
@@ -365,14 +392,17 @@ class Investigation:
         try:
             seen = {e["id"] for e in self.pool}
             out, entries = [], []
-            for identity in ids[:6]:
+            opening = step["name"] == "open_passages"
+            limit = MAX_OPEN_CHARS if opening else MAX_TOOL_CHARS
+            for identity in ids[:MAX_OPEN]:
                 if identity in seen:
                     continue
                 entry = materialize(self.db, identity)
                 row = [len(self.pool) + len(out) + 1, *_numbered(self.db, entry)]
-                if len(encode([*out, row])) > MAX_TOOL_CHARS:
+                if row[0] >= FIRST_PREVIEW or len(encode([*out, row])) > limit:
                     step["limited"] = True
                     continue
+                require_safe_text(encode(row))
                 out.append(row)
                 entries.append(entry)
                 seen.add(identity)
@@ -380,7 +410,13 @@ class Investigation:
             step["ids"] = [e["id"] for e in entries]
             result = dict(passages=out)
             if step.get("limited"):
-                result["note"] = "Some results exceeded the reading limit. Narrow the search."
+                result["note"] = (
+                    "Reading limit reached. Open fewer previews at once."
+                    if opening
+                    else "Some results exceeded the reading limit. Narrow the search."
+                )
+            elif opening and not out:
+                result["note"] = "These passages were already opened."
             elif not out:
                 result["note"] = (
                     "No new matches. Change wording or read a nearby passage."
@@ -408,6 +444,7 @@ class Investigation:
         # concerns always resolve against the current form or guide item.
         steps = result["steps"]
         trace["agentTools"] = steps
+        trace["previewCount"] = len(self.hidden)
         if "repair" in result:
             trace["repair"] = result["repair"]
         if not self.steps:
@@ -456,6 +493,10 @@ async def _run(case, key, budget, *, transport=None):
             if self.batch is None:
                 self.batch = asyncio.create_task(case.turn(list(self.calls.values())))
             replies = await self.batch
+            # Preserve the tool schemas in the cached prefix on the last turn.
+            # The call budget is also enforced independently by case.turn().
+            if case.remaining == 0:
+                agent.model_settings.tool_choice = "none"
             return replies[list(self.calls).index(ctx.tool_call_id)]
 
     turn = ToolTurn()
@@ -466,7 +507,6 @@ async def _run(case, key, budget, *, transport=None):
             description=description,
             params_json_schema=schema.model_json_schema(),
             on_invoke_tool=turn.invoke,
-            is_enabled=lambda ctx, agent: case.remaining > 0,
         )
 
     try:
@@ -486,6 +526,7 @@ async def _run(case, key, budget, *, transport=None):
             )
             agent = Agent(
                 name="Review",
+                reset_tool_choice=False,
                 instructions=INSTRUCTIONS + (PARALLEL_HINT if case.parallel else ""),
                 tools=[tool(name, *spec) for name, spec in TOOLS.items()],
                 model=OpenAIResponsesModel(model=ASTRA, openai_client=api),
@@ -501,7 +542,11 @@ async def _run(case, key, budget, *, transport=None):
             config = RunConfig(tracing_disabled=True)
             async with asyncio.timeout(135):
                 result = await Runner.run(
-                    agent, case.payload, max_turns=MAX_CALLS + 2, run_config=config, hooks=turn
+                    agent,
+                    case.payload,
+                    max_turns=MAX_CALLS + 2,
+                    run_config=config,
+                    hooks=turn,
                 )
                 answer = case.answer(result.final_output.model_dump())
                 if not answer["errors"] or case.retry:
@@ -510,6 +555,7 @@ async def _run(case, key, budget, *, transport=None):
                 # new sources, free-form provider messages or new investigation budget.
                 problems = answer["errors"]
                 packet = json.loads(case.payload)
+                packet.pop("previews", None)
                 packet.update(
                     remaining=0,
                     passages=[[i, *_numbered(case.db, e)] for i, e in enumerate(case.pool, 1)],
