@@ -68,6 +68,28 @@ def test_openai_job_can_run_twelve_readers_and_publish_in_order(index, monkeypat
     assert list(investigate_all(index, tasks, review, None, None, {})) == tasks
 
 
+def test_ranking_failure_discards_incomplete_order_and_keeps_review(index):
+    item = dict(ITEM, checks=[*ITEM["checks"], dict(id="q2", text="retain records")])
+    answers = {
+        "expand": {"alternative": "reservation notice", "competing": "storm closure"},
+        "select": {"passages": [dict(id=1, checks=[1])]},
+        "contrast": {"concerns": []},
+    }
+    ai = SimpleNamespace(ask=lambda task, *args, **kwargs: answers[task])
+    vectors = SimpleNamespace(find=lambda _: [("doc", page) for page in (1, 2, 3)])
+    ranker = SimpleNamespace(name="test", score=Mock(side_effect=[[0.1, 0.4, 0.9], RuntimeError()]))
+    with connect(index) as db:
+        baseline = investigate(db, item, ai, vectors, None, {})
+        result = investigate(db, item, ai, vectors, ranker, {})
+    details = result["analysis"]
+    trace = details["trace"]
+    assert ranker.score.call_count == 2
+    assert trace["rankingModel"] == "test" and trace["ordering"] == "hybrid"
+    assert trace["fallback"] == ["rerank"] and "hybrid search order" in details["note"]
+    assert trace["presented"] == baseline["analysis"]["trace"]["presented"]
+    assert result["evidence"] == baseline["evidence"] and result["evidence"]
+
+
 def test_query_waves_preserve_rank_order_and_isolate_one_failure(index):
     from threading import Event
 

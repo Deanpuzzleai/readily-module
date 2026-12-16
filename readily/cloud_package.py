@@ -1,11 +1,8 @@
-"""Stage an allowlisted build context with only the app and pinned public model weights."""
+"""Stage an allowlisted build context for the hosted application."""
 
 from pathlib import Path
 from shutil import copyfile
 from tempfile import mkdtemp
-
-from .minilm import DEFAULT, FILES, prepare
-from .sources import digest
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -34,7 +31,7 @@ MODULES = (
     "form",
     "ranking",
     "policy_spans",
-    "minilm",
+    "google_rank",
     "__init__",
     "embeddings",
     "lexical",
@@ -46,7 +43,7 @@ MODULES = (
 )
 
 
-def _copy(root: Path, name: Path, target: Path, expected: str | None = None):
+def _copy(root: Path, name: Path, target: Path):
     """Copy a regular file inside the approved source tree."""
     source = root / name
     if (
@@ -60,8 +57,6 @@ def _copy(root: Path, name: Path, target: Path, expected: str | None = None):
     out = target / name
     out.parent.mkdir(parents=True, exist_ok=True)
     copyfile(source, out)
-    if expected and digest(out) != expected:
-        raise ValueError("Packaged model differs from the verified version")
 
 
 def stage():
@@ -69,13 +64,13 @@ def stage():
         encoding="utf8"
     ):
         raise ValueError("Run npm --prefix web run build:cloud before staging the hosted app.")
-    prepare(ROOT / DEFAULT)
-    dest = Path(mkdtemp(prefix="cloud-", dir=ROOT / "artifacts"))
+    builds = ROOT / "artifacts"
+    builds.mkdir(exist_ok=True)
+    dest = Path(mkdtemp(prefix="cloud-", dir=builds))
     for module in MODULES:
         _copy(ROOT, Path("readily") / f"{module}.py", dest)
     for name in (
         "requirements.txt",
-        "requirements-rank.txt",
         "requirements-agents.txt",
         "requirements-cloud.txt",
         "web/dist/index.html",
@@ -88,8 +83,6 @@ def stage():
         if asset.suffix not in {".js", ".css", ".woff2"}:
             raise ValueError("Unexpected web asset")
         _copy(ROOT, asset.relative_to(ROOT), dest)
-    for name, expected in FILES.items():
-        _copy(ROOT / DEFAULT, Path(name), dest / "runtime/models/minilm", expected)
     copyfile(ROOT / "deploy/Dockerfile", dest / "Dockerfile")
     return dest
 

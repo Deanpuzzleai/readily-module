@@ -205,9 +205,8 @@ def _relevance(query, words, weights):
 class Search:
     """Offline wording search, also used when assisted review is unavailable."""
 
-    def __init__(self, db, *, reranker=None):
+    def __init__(self, db):
         self.db = db
-        self.reranker = reranker
 
     def candidates(self, q):
         terms = match_terms(q)
@@ -256,18 +255,6 @@ class Search:
                     e["checks"].append(k)
         options = [(scores, e) for scores, e in options if e["checks"]]
         options.sort(key=lambda pair: max(pair[0].values()), reverse=True)
-        # The local cross-encoder can refine a short list, never invent a check link.
-        boosts = {}
-        if self.reranker and len(options) > 1:
-            shortlist = options[:16]
-            values = self.reranker.score(
-                item["question"][:350], [e["quote"][:900] for _, e in shortlist]
-            )
-            for i, index in enumerate(
-                sorted(range(len(values)), key=values.__getitem__, reverse=True)
-            ):
-                _, e = shortlist[index]
-                boosts[e["id"]] = 1 + 0.5 / (1 + i / 3)
         picks = []
         for role, count in (("relevant", 6), ("qualification", 3)):
             pool = [(scores, e) for scores, e in options if e["role"] == role]
@@ -275,8 +262,7 @@ class Search:
 
             def value(pair):
                 scores, e = pair
-                gain = max(scores[k] * (1 if k in seen else 2) for k in e["checks"])
-                return gain * boosts.get(e["id"], 1)
+                return max(scores[k] * (1 if k in seen else 2) for k in e["checks"])
 
             for _ in range(count):
                 if not pool:

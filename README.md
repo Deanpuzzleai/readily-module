@@ -46,11 +46,33 @@ flowchart TD
     J -->|Review items| D
 ```
 
-Cloud projects use Vertex AI embeddings and Gemini when AI assistance is enabled. The optional OpenAI workflow uses GPT-6.2 Sol for search expansion and GPT-6.3 Astra for obligation extraction and evidence review. Eight workers investigate independent items and publish them in source order.
+AI-assisted projects use Gemini Embedding 2 on Vertex AI and the US Google Ranking API. Gemini handles analysis by default. The optional OpenAI workflow uses GPT-6.2 Sol for search expansion and GPT-6.3 Astra for obligation extraction and evidence review. Eight workers investigate independent items and publish them in source order.
+
+Each project combines SQLite FTS5 keyword matches with exact similarity search over 768-dimensional passage vectors. The worker sends up to 64 candidates per query to `semantic-ranker-default-005` and interleaves the resulting lists with the original hybrid ranking. If any ranking pass fails, the reader gets the original hybrid order and the reviewer sees a notice.
 
 The worker embeds independent search phrases in parallel, then combines rankings in query order. Within a workspace, an identical guide can reuse verified extraction offsets when the model, prompt, parser and application version match. Readily rebuilds duties from the new upload, retries missing sections and searches only that project's policies. Reviewer decisions stay in their original project.
 
 Astra starts with up to six full passages and short previews of the remaining shortlist. It can open up to six previews together, search for missing material or read adjacent text. Up to three independent calls can run together. The agent keeps prior observations and stable tool definitions for prompt caching. The worker enforces the call limit and reconstructs citations from the original page. A preview alone cannot support a citation. If AI evidence selection fails, Readily flags the item for manual review. Reviewers can also choose text search when creating a project.
+
+## Retrieval evaluation
+
+| Test | Method and limits |
+| --- | --- |
+| Local search | 64 form questions and 6 guide obligations over 6,512 passages in 251 eligible policies. Timings use cached query vectors on one machine and exclude remote calls. |
+| Ranking | Four form questions and six guide obligations with 64 fixed candidates each. Both rankers used the same search expansions. One item ran alone and nine ran with four workers. Times cover ranking only. The pilot used Google's global endpoint. |
+| Evidence | Two AI reviewers independently compared anonymized Astra outputs for coverage, attribution, scope, exceptions and reading burden. Each item received two votes. Exact quotes confirm source fidelity. No expert labels were available to measure completeness. |
+
+| Local search | Median | p95 |
+| --- | ---: | ---: |
+| Vector lookup | 1.05 ms | 1.73 ms |
+| Keyword lookup | 14.27 ms | 21.64 ms |
+| Original query through candidate assembly | 78.67 ms | 95.66 ms |
+
+| Ordering | Ranking time for ten items | Exact citations | Google wins / ties / losses against this ordering |
+| --- | ---: | ---: | ---: |
+| Google Ranking API | 4.68 s | 69/69 | — |
+| Local CPU cross-encoder | 24.14 s | 68/68 | 11 / 5 / 4 |
+| Hybrid alone | 0 s | 61/61 | 6 / 8 / 6 |
 
 ## Progressive reading evaluation
 
@@ -165,4 +187,4 @@ npm --prefix web test
 
 ## Cloud release
 
-For an existing GCP deployment, build with `npm --prefix web run build:cloud`. Run `python -m readily.minilm` to fetch the pinned reranker, then `python -m readily.cloud_package` to stage the image inputs. Build from the printed directory. [The release script](deploy/release.ps1) deploys the same image digest to the service and worker using the configured service accounts, Firestore database, storage bucket and Secret Manager versions.
+For an existing GCP deployment, enable `discoveryengine.googleapis.com` and grant the worker service account `discoveryengine.rankingConfigs.rank` alongside its Vertex AI prediction permission. Build with `npm --prefix web run build:cloud`, then run `python -m readily.cloud_package` to stage the image inputs. Build from the printed directory. [The release script](deploy/release.ps1) deploys the same image digest to the service and worker using the configured service accounts, Firestore database, storage bucket and Secret Manager versions.

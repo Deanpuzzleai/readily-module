@@ -710,13 +710,15 @@ def _retrieve(db, item, ai, vectors, ranker, ranges, trace, sdk, query_pool=None
     pool = candidates(db, locs, phrases, ranges, dense)
     trace["candidates"] = [e["id"] for e in pool]
     if ranker and len(pool) > 1:
+        trace["rankingModel"] = ranker.name
         try:
             extra = phrases[original_count:] if sdk else None
             pool = _rerank(pool, checks[:MAX_CHECKS], ranker, generated=extra)
             trace["reranked"] = [e["id"] for e in pool]
         except (ValueError, RuntimeError):
+            trace["ordering"] = "hybrid"
             trace["fallback"].append("rerank")
-            notes.append("Reranking was unavailable.")
+            notes.append("Reranking was unavailable. Evidence was reviewed in hybrid search order.")
     # Bounded context, retaining exact offsets and full contiguous passages.
     chosen, size = _reading_window(pool, MAX_PRESENT, trace["budget"]["characters"])
     # The SDK records full passages as they become available, separately from previews.

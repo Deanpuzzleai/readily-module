@@ -551,15 +551,6 @@ def process(folder, root, db, *, publish=None, ai=None, control=None):
             "WHERE role='policy' ORDER BY doc,page"
         )
     )
-    ranker = None
-    model_dir = root / "models" / "minilm"
-    if model_dir.is_dir() and (forms or guides):
-        from .minilm import MiniLM
-
-        try:
-            ranker = MiniLM(model_dir, threads=1 if ai is not None else 4)
-        except (ImportError, ValueError, OSError, RuntimeError):
-            warnings.append("Reranking unavailable. Using the passage index.")
     tasks = (
         (kind, item)
         for pair in zip_longest(forms, guides)
@@ -571,6 +562,7 @@ def process(folder, root, db, *, publish=None, ai=None, control=None):
     if ai is not None:
         from .assisted import investigate_all
 
+        ranker = getattr(ai, "ranker", None)
         for kind, result in investigate_all(
             folder, tasks, ai, vectors, ranker, ranges, control=control
         ):
@@ -609,7 +601,7 @@ def process(folder, root, db, *, publish=None, ai=None, control=None):
             ai=ai.stats() if isinstance(ai, CachedReview) else ai.budget.stats(),
         )
         return
-    search = Search(db, reranker=ranker)
+    search = Search(db)
     for kind, item in tasks:
         if control:
             control()

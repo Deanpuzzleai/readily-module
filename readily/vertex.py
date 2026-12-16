@@ -154,6 +154,8 @@ class Allowance:
 
 class VertexReview:
     def __init__(self, project, dollars, *, token=None, client=None, meter=None):
+        from .google_rank import GoogleRanker
+
         if token is None:
             import google.auth
             from google.auth.transport.requests import Request
@@ -180,6 +182,7 @@ class VertexReview:
         self.cache_lock = Lock()
         self.retry_at = {}
         self.retry_lock = Lock()
+        self.ranker = GoogleRanker(project, self)
 
     def close(self):
         self.client.close()

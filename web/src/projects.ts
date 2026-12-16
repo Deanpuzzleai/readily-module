@@ -68,7 +68,7 @@ export async function changeRun(project:Project, action:RunAction) {
 export function usageBreakdown(ai:NonNullable<Project['ai']>) {
   const labels:Record<string,string> = {
     'extract-form':'Form questions','extract-guide':'Guide obligations','extract-apl':'Letter obligations',
-    embedding:'Search embeddings',expand:'Search planning',investigate:'Evidence review',
+    embedding:'Search embeddings',ranking:'Passage ranking',expand:'Search planning',investigate:'Evidence review',
     select:'Evidence selection',contrast:'Comparisons',
   }
   const costs = Object.entries(ai.estimatedUSDByStage??{})

@@ -9,7 +9,7 @@ from readily.project_store import SCHEMA
 from readily.sources import encode
 
 
-def collect(pages, checks, model=None):
+def collect(pages, checks):
     item = {
         "question": " ".join(checks),
         "checks": [{"id": str(i), "text": s} for i, s in enumerate(checks)],
@@ -33,7 +33,7 @@ def collect(pages, checks, model=None):
         for i, text in enumerate(pages, 1):
             db.execute("INSERT INTO pages VALUES('doc',?,?)", (i, text))
         list(chunks(db, meta, pages))
-        result = Search(db, reranker=model).review(item)
+        result = Search(db).review(item)
         for e in result["evidence"]:
             assert e["quote"] == pages[e["page"] - 1][e["start"] : e["end"]]
             assert e["id"] == f"doc.{e['page']}.{e['start']}.{e['end']}"
@@ -90,15 +90,7 @@ def test_shared_subject_and_duration_both_matter_in_local_search():
     assert [e["page"] for e in rows] == [1]
 
 
-def test_model_is_bounded_and_cannot_replace_a_strong_numeric_match():
-    class Model:
-        seen = []
-
-        def score(self, q, texts):
-            self.seen.extend(texts)
-            return [1e6 if "optional" in t else -1e6 for t in texts]
-
-    m = Model()
+def test_offline_search_prioritizes_the_matching_notification_deadline():
     rows = collect(
         [
             "Requests require written notification within 24 hours.",
@@ -106,9 +98,8 @@ def test_model_is_bounded_and_cannot_replace_a_strong_numeric_match():
             "An unrelated request.",
         ],
         ["Requests require written notification within 24 hours."],
-        m,
     )
-    assert m.seen and rows[0]["page"] == 1 and all(e["page"] != 3 for e in rows)
+    assert rows[0]["page"] == 1 and all(e["page"] != 3 for e in rows)
 
 
 def test_no_search_terms_yield_no_evidence():

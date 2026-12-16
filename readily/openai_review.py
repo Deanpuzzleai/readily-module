@@ -1,4 +1,4 @@
-"""Job-scoped Responses adapter. Only embeddings use Vertex prediction."""
+"""Job-scoped Responses adapter with Google embeddings and passage ranking."""
 
 import json
 import os
@@ -103,6 +103,7 @@ class OpenAIReview:
         self.budget = vertex.budget
         self.map = vertex.map
         self.vector = vertex.vector
+        self.ranker = getattr(vertex, "ranker", None)
         self._headers = {"Authorization": "Bearer " + key}
         self.client = client or httpx.Client(timeout=90, follow_redirects=False, trust_env=False)
 

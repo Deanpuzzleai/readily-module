@@ -28,6 +28,7 @@ class CachedReview:
     def __init__(self, client):
         self.client = client
         self.budget, self.map, self.vector = client.budget, client.map, client.vector
+        self.ranker = getattr(client, "ranker", None)
         self.sdk_review = getattr(client, "sdk_review", False) is True
         self.review_workers = getattr(client, "review_workers", 10)
         self._lock = Lock()

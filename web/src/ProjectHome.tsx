@@ -271,7 +271,7 @@ export function ProjectHome(listing:HomeProps) {
                   aria-describedby="ph-ai-info"/>AI-assisted review
               </label>
               <p id="ph-ai-info">{assisted
-                ? <>Google Vertex AI (US) processes PDF text for search.
+                ? <>Google Cloud (US) embeds PDF text and ranks policy excerpts for each search.
                   {!openai && ' Gemini 3.1 Flash-Lite reviews excerpts.'}</>
                 : 'Text search only. No documents are sent to AI providers.'}</p>
               {assisted && (enableOpenAI || openai) && <>
