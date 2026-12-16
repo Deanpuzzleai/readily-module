@@ -1,6 +1,6 @@
 # <img src="web/public/readily.png" alt="Readily" width="200">
 
-[Open the shared workspace](https://readily-shared-vrahwkoevq-uc.a.run.app/)
+[Open the completed Medi-Cal review](https://readily-shared-vrahwkoevq-uc.a.run.app/#project/600fc1b1a13b454484e727332a47a6c5/form/1) · [Create a project](https://readily-shared-vrahwkoevq-uc.a.run.app/)
 
 Readily helps a compliance analyst find and verify policy language. It links each excerpt to the original PDF, surfaces possible exceptions and leaves every decision to the reviewer.
 
@@ -60,15 +60,19 @@ Astra starts with up to six full passages and short previews of the remaining sh
 
 The tests below measure different parts of the workflow. Only a reviewer can determine whether the policies meet a requirement. Exact citations measure whether the quoted text appears at the stated location.
 
-### Deployed workflow check
+### Deployed Medi-Cal review
+
+| Workflow | Items published | Items with policy excerpts | Items with comparisons to review | Policy excerpts verified |
+| --- | ---: | ---: | ---: | ---: |
+| Submission Review Form | 64 | 64 | 15 | 420 / 420 |
+| ECM guide | 496 proposed obligations | 489 | 83 | 2,784 / 2,784 |
 
 | Check | Result |
 | --- | --- |
-| Private Cloud Run project | 15 fictional PDFs, including a form, a guide, an APL and 12 policies |
-| Published items | 2 form questions, 2 guide duties and 1 APL duty |
-| Source verification | All 5 regulatory quotes and 6 policy excerpts matched the original page text at their recorded offsets. |
-| Exception | The reader linked a five-day exception on page 3 to a two-day rule on page 1. |
-| Execution | 17 ranking requests, no fallback on any of the 5 items, $0.21 estimated model and ranking cost |
+| Upload and scope | All 376 PDFs matched the local files by SHA-256. Of 373 policies, 251 were searchable and 122 excluded by program scope. The remaining files were the questionnaire, APL and ECM guide. |
+| Source verification | All 3,204 policy excerpts and 1,255 regulatory excerpts matched the indexed page text at their recorded offsets. Repeated citations count separately. |
+| Manual review | Seven obligations had no suggested policy evidence. The verifier rejected 38 form and 7 guide extraction suggestions. The reader retained full wording for 67 guide selections to preserve scope. No expert labels establish how many obligations the guide contains. |
+| One full run | 18 min 49 s from submission to completion with eight review workers. Estimated usage was $55.43 for extraction, search expansion, embeddings, ranking and evidence review. Hosting and storage are separate. |
 
 ### Retrieval and ranking
 
