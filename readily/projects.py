@@ -596,6 +596,8 @@ def workspace(api: APIRouter, dist: Path | str) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.include_router(api)
 
+    # Cloud Run reserves some paths ending in z. Keep the local alias for existing clients.
+    @app.get("/health")
     @app.get("/healthz")
     async def health():
         return {"status": "ok"}

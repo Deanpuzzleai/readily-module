@@ -45,7 +45,8 @@ async def test_private_project_routes_and_spa(workspace):
         listing = await session.get("/api/projects")
         data = listing.json()
         assert data["cloud"] and not data["shared"] and data["projects"] == []
-        assert (await session.get("/healthz")).json() == {"status": "ok"}
+        for path in ("/health", "/healthz"):
+            assert (await session.get(path)).json() == {"status": "ok"}
         for response in (home, js, listing):
             assert response.headers["cache-control"] == "private, no-store"
             assert response.headers["referrer-policy"] == "no-referrer"
@@ -63,5 +64,5 @@ async def test_shared_gate_also_covers_assets_and_health(workspace, monkeypatch)
     async with client() as session:
         assert 'name="password"' in (await session.get("/")).text
         assert (await session.get("/mark.svg")).text == "<svg/>"
-        for path in ("/api/projects", "/healthz", "/assets/main.js"):
+        for path in ("/api/projects", "/health", "/healthz", "/assets/main.js"):
             assert (await session.get(path)).status_code == 401
