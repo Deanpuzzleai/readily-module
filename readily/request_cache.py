@@ -29,7 +29,7 @@ class CachedReview:
         self.client = client
         self.budget, self.map, self.vector = client.budget, client.map, client.vector
         self.sdk_review = getattr(client, "sdk_review", False) is True
-        self.review_workers = getattr(type(client), "review_workers", 10)
+        self.review_workers = getattr(client, "review_workers", 10)
         self._lock = Lock()
         self._requests = {}
         self._hits = Counter()

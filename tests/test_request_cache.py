@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 from readily.assisted import SELECTION
+from readily.openai_review import OpenAIReview
 from readily.request_cache import CachedReview
 from readily.vertex import Allowance
 
@@ -103,3 +104,18 @@ def test_worker_review_configuration_is_preserved():
     assert wrapped.sdk_review and wrapped.review_workers == 4
     assert wrapped.model_for("expand") == "search"
     assert wrapped.model_for("contrast") == "review"
+
+
+@pytest.mark.parametrize(
+    "setting,expected",
+    [(None, 8), ("1", 1), ("12", 12), ("0", 8), ("13", 8), ("invalid", 8)],
+)
+def test_worker_count_is_scoped_to_openai_job(monkeypatch, setting, expected):
+    if setting is None:
+        monkeypatch.delenv("READILY_REVIEW_WORKERS", raising=False)
+    else:
+        monkeypatch.setenv("READILY_REVIEW_WORKERS", setting)
+    vertex = fake()
+    review = CachedReview(OpenAIReview(vertex, "test-key", client=Mock()))
+    assert review.review_workers == expected
+    assert CachedReview(vertex).review_workers == 10

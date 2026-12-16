@@ -5,7 +5,9 @@ param(
     [string]$Region = 'us-central1',
     [ValidatePattern('^[1-9][0-9]*$')][string]$OpenAISecretVersion,
     [switch]$Shared,
-    [switch]$OpenLogin
+    [switch]$OpenLogin,
+    [ValidateSet(4,6,8)][int]$WorkerCpu = 4,
+    [ValidateRange(1,12)][int]$ReviewWorkers = 8
 )
 $ErrorActionPreference = "Stop"
 $service = 'readily'
@@ -33,7 +35,7 @@ if ($OpenAISecretVersion) {
     $workerSecrets = @("--set-secrets=OPENAI_API_KEY=OPENAI_API_KEY:$OpenAISecretVersion")
 }
 gcloud.cmd run jobs deploy "$service-worker" --image=$image --region=$Region --project=$Project --service-account=$worker `
-    --set-env-vars=$envs --command=python --args="-m,readily.cloud_worker" --cpu=4 --memory=8Gi `
+    --set-env-vars="$envs,READILY_REVIEW_WORKERS=$ReviewWorkers" --command=python --args="-m,readily.cloud_worker" --cpu=$WorkerCpu --memory=8Gi `
     --tasks=1 --max-retries=0 --task-timeout=4h @workerSecrets --quiet
 if ($LASTEXITCODE) { throw 'Job release failed' }
 gcloud.cmd run jobs add-iam-policy-binding "$service-worker" --region=$Region --project=$Project `

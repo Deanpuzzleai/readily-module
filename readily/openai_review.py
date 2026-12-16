@@ -1,6 +1,7 @@
 """Job-scoped Responses adapter. Only embeddings use Vertex prediction."""
 
 import json
+import os
 from decimal import Decimal
 
 import httpx
@@ -18,6 +19,7 @@ CACHE_RATES = {
 }  # read, 30m write
 URL = "https://api.openai.com/v1/responses"
 INPUT_LIMIT = 40_000
+MAX_REVIEW_WORKERS = 12
 
 
 def _strict(schema):
@@ -95,6 +97,9 @@ class OpenAIReview:
             raise ValueError("OpenAI credential unavailable")
         self._vertex = vertex
         self._key = key
+        workers = os.getenv("READILY_REVIEW_WORKERS", "").strip()
+        if workers in {str(n) for n in range(1, MAX_REVIEW_WORKERS + 1)}:
+            self.review_workers = int(workers)
         self.budget = vertex.budget
         self.map = vertex.map
         self.vector = vertex.vector

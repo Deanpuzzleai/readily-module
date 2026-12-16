@@ -13,6 +13,7 @@ import numpy as np
 
 from .embeddings import query_input
 from .lexical import lexical_terms
+from .openai_review import MAX_REVIEW_WORKERS
 from .policy_spans import passage
 from .privacy import has_credentials
 from .project_index import _features, _windows, lexical, match_terms, page
@@ -945,9 +946,10 @@ def investigate_all(folder, tasks, ai, vectors, ranker, ranges, *, control=None)
             return results
 
     workers = getattr(ai, "review_workers", 8)
-    if type(workers) is not int or not 1 <= workers <= 10:
+    sdk = getattr(ai, "sdk_review", False) is True
+    if type(workers) is not int or not 1 <= workers <= (MAX_REVIEW_WORKERS if sdk else 10):
         workers = 8
-    batch = getattr(ai, "sdk_review", False) is True and os.getenv("READILY_MICROBATCH") == "1"
+    batch = sdk and os.getenv("READILY_MICROBATCH") == "1"
     groups = _groups(tasks, batch)
     ready, pending, index = {}, set(), 0
     # One pool per project, not one pool per item. Never wait on the reader pool

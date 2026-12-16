@@ -48,6 +48,26 @@ def test_slow_reader_does_not_block_refilling_workers_or_change_order(index, mon
     )
 
 
+def test_openai_job_can_run_twelve_readers_and_publish_in_order(index, monkeypatch):
+    from threading import Barrier
+
+    from readily.openai_review import OpenAIReview
+    from readily.request_cache import CachedReview
+
+    monkeypatch.setenv("READILY_REVIEW_WORKERS", "12")
+    monkeypatch.delenv("READILY_MICROBATCH", raising=False)
+    review = CachedReview(OpenAIReview(Mock(), "test-key", client=Mock()))
+    ready = Barrier(12, timeout=5)
+
+    def fake(db, item, *args, query_pool):
+        ready.wait()
+        return item
+
+    monkeypatch.setattr("readily.assisted.investigate", fake)
+    tasks = [("forms", n) for n in range(12)]
+    assert list(investigate_all(index, tasks, review, None, None, {})) == tasks
+
+
 def test_query_waves_preserve_rank_order_and_isolate_one_failure(index):
     from threading import Event
 
