@@ -54,6 +54,7 @@ class Allowance:
         self.limit = int(Decimal(str(dollars)) * 1_000_000)
         self._reserved = self._spent = Decimal(0)
         self._meter = meter
+        self.control = None
         self.lock = Lock()
         self._funds = Condition(self.lock)
         self.counts = Counter()
@@ -87,6 +88,8 @@ class Allowance:
             self._fits(Decimal(str(minimum)))
 
     def hold(self, task, cost, *, wait=0):
+        if self.control is not None:
+            self.control()
         cost = Decimal(str(cost))
         with self._funds:
             if not self._funds.wait_for(lambda: self._fits(cost), timeout=wait):

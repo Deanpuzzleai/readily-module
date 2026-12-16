@@ -36,6 +36,26 @@ def test_stale_holds_cannot_be_released_by_another_worker(store):
     assert store.ai_remaining() == 0.30
 
 
+def test_resuming_does_not_reset_the_project_allowance(store, monkeypatch):
+    from fastapi import HTTPException
+
+    key = reserve(store)
+    store.control(key, "pause")
+    store.allowance(key, 125_000, reservation=OWNER)
+    store.finish_stop(key)
+    assert store.control(key, "resume")[1]
+    store.transition(key, "queued", "processing", "Reading PDFs", "Resuming")
+    assert store.allowance(key, reservation="next") == 0.075
+    store.control(key, "pause")
+    store.allowance(key, 75_000, reservation="next")
+    store.finish_stop(key)
+    assert store.ai_remaining() == 0.30
+    assert store.ref(key).get().to_dict()["charged"] == 200_000
+    with pytest.raises(HTTPException) as e:
+        store.control(key, "resume")
+    assert e.value.status_code == 409
+
+
 def test_operator_job_keeps_the_default_ledger_intact_even_on_reconciliation(store, monkeypatch):
     monkeypatch.setenv("READILY_METER", "special")
     key = reserve(store)

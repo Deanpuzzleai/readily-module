@@ -96,6 +96,8 @@
 .ph-projects svg { color:var(--brand) }
 .ph-dot { width:8px; height:8px; border-radius:50%; flex:none; background:#3580c5 }
 .ph-dot.complete { background:#19a278 }
+.ph-dot.paused,.ph-dot.pausing { background:#bb790c }
+.ph-dot.cancelled,.ph-dot.cancelling { background:#71848f }
 .ph-dot.failed { background:#b95023 }
 @media (min-width:981px) and (max-height:820px) {
   .ph main { padding-top:16px }

@@ -198,6 +198,30 @@ def router(store, submit=launch):
                 )
         return state
 
+    def change(key, action):
+        state, resume = store.control(key, action)
+        if resume:
+            try:
+                submit(key)
+            except Exception:
+                # A lost response can arrive after the new job has claimed the queue.
+                state = store.finish_stop(key, launch_failed=True)
+                if state["status"] == "paused":
+                    raise HTTPException(503, "Could not resume analysis. Try again.") from None
+        return state
+
+    @api.post("/{key}/pause")
+    def pause(key: str):
+        return change(key, "pause")
+
+    @api.post("/{key}/resume")
+    def resume(key: str):
+        return change(key, "resume")
+
+    @api.post("/{key}/cancel")
+    def cancel(key: str):
+        return change(key, "cancel")
+
     @api.get("/{key}")
     def get(key: str, after: int = 0):
         return store.changes(key, after)
@@ -215,7 +239,7 @@ def router(store, submit=launch):
                     yield "data: " + encode(current) + "\n\n"
                     cursor, last, idle = current["cursor"], state, 0
                 if cursor == state["forms"] + state["guides"]:
-                    if state["status"] in {"failed", "complete"}:
+                    if state["status"] in {"failed", "complete", "paused", "cancelled"}:
                         return
                     idle += 1
                     if idle % 10 == 0:

@@ -55,6 +55,106 @@ async def submit(api, policy=POLICY):
     return key, url
 
 
+async def test_stop_before_claim_is_idempotent_and_cancel_is_final(api):
+    key, url = await submit(api)
+    for _ in range(2):
+        response = await api.client.post(url + "/pause")
+        assert response.json()["status"] == "paused" and response.json()["canResume"]
+    cloud_worker.run(api.store, key, api.root)
+    assert (await api.client.get(url)).json()["cursor"] == 0
+    assert (await api.client.post(url + "/cancel")).json()["status"] == "cancelled"
+    assert (await api.client.post(url + "/resume")).status_code == 409
+    assert api.jobs == [key]
+
+
+async def test_pause_after_publication_reuses_snapshot_and_retains_results(api, monkeypatch):
+    key, url = await submit(api)
+    original = cloud_store.Publisher.item_ready
+
+    def pause_after_one(publisher, state, kind, item):
+        original(publisher, state, kind, item)
+        if state["forms"] + state["guides"] == 1:
+            assert api.store.control(key, "pause")[0]["status"] == "pausing"
+
+    monkeypatch.setattr(cloud_store.Publisher, "item_ready", pause_after_one)
+    cloud_worker.run(api.store, key, api.root)
+    paused = (await api.client.get(url)).json()
+    assert paused["cursor"] == 1 and paused["project"]["status"] == "paused"
+    assert paused["project"]["checkpoint"] and paused["project"]["canResume"]
+    for _ in range(2):
+        assert (await api.client.post(url + "/resume")).json()["status"] == "queued"
+    assert api.jobs == [key, key]
+    monkeypatch.setattr(project_worker, "_extract", lambda _: pytest.fail("Repeated extraction"))
+    cloud_worker.run(api.store, key, api.root)
+    complete = (await api.client.get(url)).json()
+    assert complete["project"]["status"] == "complete" and complete["cursor"] == 3
+    assert complete["forms"][0] == paused["forms"][0]
+    assert [f["number"] for f in complete["forms"]] == [1, 2]
+    assert (await api.client.post(url + "/cancel")).status_code == 409
+
+
+async def test_cancel_wins_race_with_immutable_index_upload(api, monkeypatch):
+    key, url = await submit(api)
+    publish = cloud_store.Publisher.index_ready
+
+    def cancel(publisher, db):
+        api.store.control(key, "pause")
+        assert api.store.control(key, "cancel")[0]["status"] == "cancelling"
+        publish(publisher, db)
+
+    monkeypatch.setattr(cloud_store.Publisher, "index_ready", cancel)
+    cloud_worker.run(api.store, key, api.root)
+    view = (await api.client.get(url)).json()
+    assert view["cursor"] == 0 and view["project"]["status"] == "cancelled"
+    assert (await api.client.post(url + "/resume")).status_code == 409
+
+
+async def test_resume_submission_failure_restores_paused_state(api):
+    key, url = await submit(api)
+    await api.client.post(url + "/pause")
+    api.store.control(key, "resume")
+    assert api.store.finish_stop(key, launch_failed=True)["status"] == "paused"
+    assert api.store.control(key, "resume")[1]
+    api.store.transition(key, "queued", "processing", "Reading PDFs", "Starting")
+    assert api.store.finish_stop(key, launch_failed=True)["status"] == "processing"
+
+
+async def test_ai_stop_blocks_new_calls_and_carries_usage_into_resume(api, monkeypatch):
+    from readily.vertex import Allowance
+
+    monkeypatch.setenv("READILY_AI_TOTAL", "1")
+    monkeypatch.setenv("READILY_AI_LIMIT", "1")
+    key, url = await submit(api)
+    api.store.ref(key).update({"state.assisted": True})
+    limits = []
+
+    def client(limit, **kwargs):
+        limits.append(limit)
+        return SimpleNamespace(budget=Allowance(limit), close=lambda: None)
+
+    def simulated(folder, root, db, *, publish, ai, control):
+        budget = ai.budget
+        budget.hold("review", 150_000)
+        budget.settle(150_000, 125_000, False, task="review")
+        if len(limits) == 1:
+            api.store.control(key, "pause")
+            publish.last_check = 0
+            budget.hold("review", 100)
+            pytest.fail("Sent another request after stopping")
+        project_worker.update(db, status="complete", ai=budget.stats())
+
+    monkeypatch.setattr(cloud_worker, "review_client", client)
+    monkeypatch.setattr(cloud_worker, "process", simulated)
+    cloud_worker.run(api.store, key, api.root)
+    assert (await api.client.get(url)).json()["project"]["status"] == "paused"
+    assert (await api.client.post(url + "/resume")).status_code == 200
+    cloud_worker.run(api.store, key, api.root)
+    assert limits == [1, 0.875]
+    stats = api.store.ref(key).get().to_dict()["state"]["ai"]
+    assert stats["estimatedUSD"] == 0.25 and stats["limitUSD"] == 1
+    assert stats["calls"]["review"] == 2 and api.store.ai_remaining() == 0.75
+
+
 async def test_openai_project_uses_sdk_for_both_routes_and_publishes_verified_quotes(
     api, monkeypatch
 ):

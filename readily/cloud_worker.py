@@ -3,12 +3,13 @@
 import os
 import signal
 from pathlib import Path
+from shutil import copyfile
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
-from .cloud_store import OPENAI_MIN_USD, Publisher, clients, timestamp, upload_time
+from .cloud_store import OPENAI_MIN_USD, Publisher, clients, upload_time
 from .project_store import SCHEMA, connect, status
-from .project_worker import InputError, process
+from .project_worker import InputError, InterruptedReview, process
 from .reuse import remember_completed
 from .sources import encode
 
@@ -34,6 +35,26 @@ def review_client(limit, *, openai=False):
         raise
 
 
+def _open_inputs(publisher, files, state, db):
+    db.executescript(SCHEMA)
+    db.execute(
+        "INSERT INTO state(payload) VALUES(?)",
+        (encode(dict(state, status="queued")),),
+    )
+    for index, file in enumerate(files):
+        publisher.check()
+        data = file.to_dict()
+        publisher.workspace.bucket.blob(data["blob"]).download_to_filename(
+            str(publisher.folder / (file.id + ".pdf"))
+        )
+        db.execute(
+            "INSERT INTO files(id,role,name,sha,size,uploaded_at) VALUES(?,?,?,?,?,?)",
+            (file.id, data["role"], data["name"], data["sha"], data["size"], upload_time(file)),
+        )
+        publisher.progress(dict(state, done=index + 1, total=len(files)))
+    db.commit()
+
+
 def run(workspace, key, root):
     state, claimed = workspace.transition(
         key, "queued", "processing", "Reading PDFs", "Fetching PDFs."
@@ -42,6 +63,8 @@ def run(workspace, key, root):
         return
     ref = workspace.ref(key)
     ai = None
+    previous = state.pop("ai", None)
+    stopped = False
     try:
         if state.get("assisted"):
             reservation = uuid4().hex
@@ -63,38 +86,30 @@ def run(workspace, key, root):
                 )
         with TemporaryDirectory(prefix="readily-") as folder:
             folder = Path(folder)
+            publisher = Publisher(workspace, key, folder, previous)
+            if ai is not None:
+                ai.budget.control = publisher.check
+            publisher.check()
+            files = list(ref.collection("files").stream())
+            if not files or len(files) != state["documents"]:
+                raise InputError("Missing uploaded files. Please recreate this project.")
+            if state.get("checkpoint"):
+                # Work on a disposable copy, never mutate the reader's cached snapshot.
+                with workspace.index(key) as source:
+                    copyfile(source / "project.sqlite", folder / "project.sqlite")
             with connect(folder, create=True) as db:
-                db.executescript(SCHEMA)
-                db.execute(
-                    "INSERT INTO state(payload) VALUES(?)",
-                    (encode(dict(state, status="queued")),),
-                )
-                files = list(ref.collection("files").stream())
-                if not files or len(files) != state["documents"]:
-                    raise InputError("Missing uploaded files. Please recreate this project.")
-                publisher = Publisher(workspace, key, folder)
-                for index, file in enumerate(files):
-                    data = file.to_dict()
-                    workspace.bucket.blob(data["blob"]).download_to_filename(
-                        str(folder / (file.id + ".pdf"))
-                    )
+                if state.get("checkpoint"):
                     db.execute(
-                        "INSERT INTO files(id,role,name,sha,size,uploaded_at) VALUES(?,?,?,?,?,?)",
-                        (
-                            file.id,
-                            data["role"],
-                            data["name"],
-                            data["sha"],
-                            data["size"],
-                            upload_time(file),
-                        ),
+                        "UPDATE state SET payload=?", (encode(dict(state, status="queued")),)
                     )
-                    publisher.progress(dict(state, done=index + 1, total=len(files)))
-                db.commit()
-                process(folder, root, db, publish=publisher, ai=ai)
-                completed = dict(status(db), touched=timestamp())
-                ref.update({"state": completed})
+                    db.commit()
+                else:
+                    _open_inputs(publisher, files, state, db)
+                process(folder, root, db, publish=publisher, ai=ai, control=publisher.check)
+                completed = publisher.publish(status(db))
                 remember_completed(workspace, files, completed)
+    except InterruptedReview:
+        stopped = True
     except Exception as error:
         # Preserve the last *published* counters, even if an item write failed.
         message = (
@@ -102,13 +117,11 @@ def run(workspace, key, root):
             if isinstance(error, InputError)
             else "Processing stopped. Your completed items are available."
         )
-        ref.update(
-            {
-                "state.status": "failed",
-                "state.stage": "Review stopped",
-                "state.error": message,
-            }
-        )
+        _, failed = workspace.transition(key, "processing", "failed", "Review stopped", message)
+        if not failed:
+            stopped = True
+            return
+        ref.update({"state.error": message})
         if not isinstance(error, InputError):
             print("Project processing error:", type(error).__name__, flush=True)
             raise SystemExit(1) from None
@@ -120,6 +133,9 @@ def run(workspace, key, root):
                 workspace.allowance(
                     key, ai.budget.spent + ai.budget.reserved, reservation=reservation
                 )
+        if stopped:
+            usage = publisher.usage(ai.budget.stats()) if ai is not None else previous
+            workspace.finish_stop(key, usage)
 
 
 def interrupted(*_):

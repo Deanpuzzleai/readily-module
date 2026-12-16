@@ -1,12 +1,12 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { ArrowLeft, ArrowRight, BookOpen, ChevronLeft, ChevronRight, CircleAlert, CircleCheck,
-  ClipboardList, Cloud, Download, FileText, HardDrive, LoaderCircle, PanelLeft, Paperclip, WifiOff, X } from 'lucide-react'
+  CirclePause, CircleStop, ClipboardList, Cloud, Download, FileText, HardDrive, LoaderCircle, PanelLeft, Paperclip, WifiOff, X } from 'lucide-react'
 import { Brand } from './Brand'
 import { ProjectFiles } from './ProjectFiles'
 import { downloadCsv } from './csv'
 import { blank, choices, deskApi, deskHash, deskRoute, draftReview, exportName, exportRows, keyFor, pageUrl, restoreDraft, reviewed, tabCopy,
   type Draft, type EvidenceData, type Excerpt, serialize } from './evidence'
-import { projectMode, usageBreakdown, type Project } from './projects'
+import { isRunning, projectMode, statusLabels, usageBreakdown, type Project } from './projects'
 import { EvidenceList } from './EvidenceList'
 import { comparisonTerm, reference } from './curation'
 import { Ledger, Modal, Queue, SourceReader, useBlockNotes } from './DeskTools'
@@ -16,7 +16,7 @@ import './evidence.css'
 
 type RecordState = {draft: Draft, raw: string | null, local: boolean}
 type Saved = Record<string, RecordState>
-type Props = {data: EvidenceData, project: Project, reconnecting?: boolean}
+type Props = {data: EvidenceData, project: Project, reconnecting?: boolean, actions:ReactNode}
 type Ready = {forms: number, guides: number}
 
 async function load(data: EvidenceData, start: Ready, cloud?:CloudDrafts) {
@@ -88,7 +88,7 @@ function CloudReview(props:Props) {
   return <ReviewState {...props} cloud={cloud}/>
 }
 
-function ReviewState({data,project,reconnecting,cloud}: Props & {cloud?:CloudDrafts}) {
+function ReviewState({data,project,reconnecting,actions,cloud}: Props & {cloud?:CloudDrafts}) {
   const [saved, set] = useState<Saved>({})
   const [ready, mark] = useState<Ready>({forms:0,guides:0})
   const forms = data.forms.length, guides = data.guideReviews.length
@@ -106,21 +106,24 @@ function ReviewState({data,project,reconnecting,cloud}: Props & {cloud?:CloudDra
   const restoring = ready.forms<forms || ready.guides<guides
   const visible = {...data,forms:data.forms.slice(0,ready.forms),guideReviews:data.guideReviews.slice(0,ready.guides),
     project:restoring ? {...data.project,partial:true} : data.project}
-  return <Desk data={visible} project={project} reconnecting={reconnecting} saved={saved} cloud={cloud}
+  return <Desk data={visible} project={project} reconnecting={reconnecting} actions={actions} saved={saved} cloud={cloud}
     update={(key,state)=>set(s=>({...s,[key]:state}))}/>
 }
 
-function RunStatus({project,ready,reconnecting,details}: {
-  project:Project,ready:number,reconnecting?:boolean,details:()=>void,
+function RunStatus({project,ready,reconnecting,details,actions}: {
+  project:Project,ready:number,reconnecting?:boolean,details:()=>void,actions:ReactNode,
 }) {
   const {status,stage,detail,done,total,warnings} = project
   const failed = status === 'failed'
-  const running = !failed && status !== 'complete'
+  const running = isRunning(status)
+  const paused = status==='paused', cancelled = status==='cancelled'
   const attention = failed || warnings.length>0 || project.ai?.capped
-  const title = reconnecting ? 'Reconnecting' : failed ? 'Processing stopped' : running ? stage : 'Processing complete'
+  const title = reconnecting ? 'Reconnecting' : failed ? 'Processing stopped' :
+    status==='processing' ? stage : status==='complete' ? 'Processing complete' : statusLabels[status]
   const detailText = reconnecting ? 'Showing the last results received.' :
-    failed ? project.error || detail : running ? detail : projectMode(project)
-  return <div className={'ev-run' + (failed || reconnecting ? ' ev-stale' : '')}>
+    failed ? project.error || detail : cancelled ? 'Completed items and drafts remain available.' :
+    status==='complete' ? projectMode(project) : detail
+  return <div className={'ev-run' + (failed || reconnecting || paused || cancelled ? ' ev-stale' : '')}>
     <div className="ev-run-content">
       <div className="ev-run-project">
         <strong className="ev-project-name" title={project.name}>{project.name}</strong>
@@ -128,17 +131,19 @@ function RunStatus({project,ready,reconnecting,details}: {
       </div>
       <div className="ev-run-status" role="status" aria-atomic="true">
         {reconnecting ? <WifiOff size={16}/> : failed ? <CircleAlert size={16}/> :
+          cancelled ? <CircleStop size={16}/> : paused ? <CirclePause size={16}/> :
           running ? <LoaderCircle className="ev-spin" size={16}/> : <CircleCheck size={16}/>}
         <strong>{title}</strong>
         {detailText && <span title={detailText}>{detailText}</span>}
       </div>
       <div className="ev-run-count">
-        {running && !reconnecting && <>
+        {(running || paused) && !reconnecting && <>
           <progress aria-label={stage} value={total ? done : undefined} max={total || 1}/>
           {total > 0 && <span>{done} / {total}</span>}
         </>}
         <strong>{ready} ready</strong>
       </div>
+      {actions}
       {(attention || project.ai || project.assisted || project.shared) &&
         <button className={attention ? 'ev-warnings' : 'ev-details'} onClick={details}>
           {attention && <CircleAlert size={14}/>}
@@ -148,12 +153,12 @@ function RunStatus({project,ready,reconnecting,details}: {
   </div>
 }
 
-function Desk({data,project,reconnecting,saved,update,cloud}: Props & {
+function Desk({data,project,reconnecting,saved,update,cloud,actions}: Props & {
   cloud?:CloudDrafts,
   saved: Saved, update: (key:string, value:RecordState)=>void,
 }) {
   const api = deskApi(data)
-  const running = !['complete','failed'].includes(project.status)
+  const running = isRunning(project.status)
   const [route, setRoute] = useState(()=>deskRoute(data,location.hash))
   const showForms = !!data.forms.length || (running && project.formTotal !== 0)
   const showGuide = !showForms || !!data.guideReviews.length || !!data.guide.ledger.length ||
@@ -299,7 +304,8 @@ function Desk({data,project,reconnecting,saved,update,cloud}: Props & {
       </div>
     </div></header>
     <RunStatus project={project} ready={data.forms.length+data.guideReviews.length}
-      reconnecting={reconnecting} details={()=>show('notices')}/>
+      reconnecting={reconnecting} details={()=>show('notices')} actions={actions}/>
+    {project.status==='paused' && project.resumeNote && <div className="caution ev-alert">{project.resumeNote}</div>}
     {issue && <div role="alert" className="caution ev-alert">
       {issue.key.replace('-', ' ')} · {issue.issue==='conflict'
         ? 'Another tab or reviewer saved a different version. Export your changes before reloading the project.'

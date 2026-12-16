@@ -16,7 +16,7 @@ const date = new Intl.DateTimeFormat(undefined, {day:'numeric', month:'short', y
 const time = new Intl.DateTimeFormat(undefined, {hour:'numeric', minute:'2-digit', second:'2-digit', timeZoneName:'short'})
 const names = new Intl.Collator(undefined,{numeric:true,sensitivity:'base'})
 
-function FileRow({file:f, path, failed}:{file:Upload, path:string, failed:boolean}) {
+function FileRow({file:f, path, pending}:{file:Upload, path:string, pending:string}) {
   const uploaded = f.uploadedAt && new Date(f.uploadedAt)
   const code = f.code && !f.name.toLowerCase().includes(f.code.toLowerCase()) ? ' · '+f.code : ''
   return <li className="pf-row">
@@ -31,7 +31,7 @@ function FileRow({file:f, path, failed}:{file:Upload, path:string, failed:boolea
     {uploaded && Number.isFinite(uploaded.getTime()) ? <time dateTime={uploaded.toISOString()}>{date.format(uploaded)} <span>{time.format(uploaded)}</span></time>
       : <span>Upload time unavailable</span>}
     <div className="pf-view">
-      {f.eligible===null ? (failed ? 'Unprocessed' : 'Processing…') :
+      {f.eligible===null ? pending :
         f.restricted && !f.eligible ? 'Withheld' :
         <a href={path+'/'+encodeURIComponent(f.id)} target="_blank" rel="noopener noreferrer"
           aria-label={'Open '+(f.restricted?'redacted text of ':'')+f.name+' in a new tab'}>
@@ -64,6 +64,8 @@ function Inventory({project, close}:{project:Project, close:()=>void}) {
     return ()=>ctrl.abort()
   },[path,attempt])
   const policies = files?.filter(f=>f.role==='policy') ?? []
+  const pending = project.status==='paused' ? 'Paused' :
+    project.status==='failed' || project.status==='cancelled' ? 'Unprocessed' : 'Processing…'
   const excluded = policies.filter(f=>f.eligible===false).length
   const term = query.trim().toLowerCase()
   const shown = files?.filter(f=>(!filter || (filter==='outside' ? f.eligible===false : f.role===filter)) &&
@@ -92,7 +94,7 @@ function Inventory({project, close}:{project:Project, close:()=>void}) {
         {!!excluded && ' · '+excluded+(excluded===1?' policy':' policies')+' outside the review program'}</p>
       <div className="pf-row pf-head" aria-hidden="true"><span>Filename</span><span>Size</span><span>Uploaded</span></div>
       {shown?.length ? <ul key={query+':'+filter} aria-label="Uploaded files">
-        {shown.map(f=><FileRow file={f} path={path} key={f.id} failed={project.status==='failed'}/>)}
+        {shown.map(f=><FileRow file={f} path={path} key={f.id} pending={pending}/>)}
       </ul> : <p>No files match this search.</p>}
     </>}
   </dialog>

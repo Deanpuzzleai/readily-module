@@ -14,7 +14,9 @@ export type Project = {
   vectorCount?:number
   id: string
   name: string
-  status: 'uploading' | 'queued' | 'processing' | 'complete' | 'failed'
+  status: 'uploading' | 'queued' | 'processing' | 'pausing' | 'paused' | 'cancelling' | 'cancelled' | 'complete' | 'failed'
+  canResume?: boolean
+  resumeNote?: string
   stage: string
   detail: string
   done: number
@@ -35,6 +37,32 @@ export type Listing = {
 }
 
 export const OPENAI_MIN_USD = 0.17
+
+export const statusLabels:Record<Project['status'],string> = {
+  uploading:'Uploading', queued:'Queued', processing:'Processing', pausing:'Pausing',
+  paused:'Paused', cancelling:'Cancelling', cancelled:'Cancelled', complete:'Complete', failed:'Needs attention',
+}
+export function isRunning(status:Project['status']) {
+  return status==='queued' || status==='processing' || status==='pausing' || status==='cancelling'
+}
+
+export type RunAction = 'pause' | 'resume' | 'cancel'
+export function runActions({status,canResume}:Pick<Project,'status'|'canResume'>):RunAction[] {
+  if (status==='queued' || status==='processing') return ['pause','cancel']
+  if (status==='paused' && canResume!==false) return ['resume','cancel']
+  return status==='paused' || status==='pausing' ? ['cancel'] : []
+}
+
+export async function changeRun(project:Project, action:RunAction) {
+  if (!runActions(project).includes(action)) throw Error('This action is no longer available.')
+  const response = await projectFetch('/api/projects/'+encodeURIComponent(project.id)+'/'+action,
+    {method:'POST'},30000)
+  const result = await response.json().catch(()=>null)
+  if (!response.ok || result?.id!==project.id || !Object.hasOwn(statusLabels,result?.status))
+    throw Error(typeof result?.detail==='string' && response.status<500 ? result.detail :
+      'Could not confirm the change. Check the latest project status before trying again.')
+  return result as Project
+}
 
 export function usageBreakdown(ai:NonNullable<Project['ai']>) {
   const labels:Record<string,string> = {

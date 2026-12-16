@@ -29,6 +29,14 @@
 .ev-warnings { color: #754d0a; background: #fff6dc; border: 1px solid #f1deb6 }
 .ev-details { color: var(--brand); border: 1px solid #bbdacf }
 .ev-details:hover { background: #fff }
+.ev-run-content:has(.run-actions) .ev-run-project { max-width:26% }
+.ev-run-status strong { overflow:hidden; text-overflow:ellipsis }
+.ev-run-status span { min-width:0; flex-shrink:100 }
+@media (min-width:881px) and (max-width:1170px) {
+  .ev-run-content:has(.run-actions) { gap:10px }
+  .ev-run-content:has(.run-actions) .ev-run-count progress { display:none }
+  .ev-run-content:has(.run-actions) .ev-run-status span { display:none }
+}
 .ev-quick { display: flex; gap: 6px; margin-bottom: 10px; flex-wrap: wrap }
 .ev-quick button { padding: 6px 9px; border: 1px solid #dae4e6; color: #475e6a; font-size: 12px; border-radius: 7px }
 .ev-quick button:hover, .ev-quick button[aria-pressed=true] { color: var(--brand); background: #ecf7f2; border-color: #76b3a2 }
@@ -171,6 +179,19 @@
   .ev-decision textarea, .ev-search .search input { font-size: 16px }
   .arrows .icon { min-height: 32px; min-width: 32px }
   .reader .subtle { min-height: 34px }
+}
+@media (max-width:880px) {
+  .ev-run-content:has(.run-actions) { grid-template-columns:minmax(0,1fr) auto; gap:6px 8px }
+  .ev-run-content:has(.run-actions) .ev-run-project { grid-column:1; grid-row:1; max-width:none }
+  .ev-run-content:has(.run-actions) :is(.ev-warnings,.ev-details) { grid-column:2; grid-row:1; justify-self:end }
+  .ev-run-content:has(.run-actions) .ev-run-status { grid-column:1; grid-row:2 }
+  .ev-run-content:has(.run-actions) .run-actions { grid-column:2; grid-row:2; justify-self:end }
+  .ev-run-content:has(.run-actions) .ev-run-count { grid-column:1/-1; grid-row:3; width:100% }
+  .ev-run-content:has(.run-actions) .ev-run-count progress { flex:1 }
+  .ev-run-content:has(.run-actions) .ev-run-count strong { margin-left:auto }
+}
+@media (max-width:470px) {
+  .ev-run-content:has(.run-actions) .ev-run-status span { display:none }
 }
 .source-context { background: #fff9e9; white-space: normal }
 .source-context mark { font-weight: 700; background: #ffe18a }

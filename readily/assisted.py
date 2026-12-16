@@ -147,7 +147,22 @@ class Vectors:
         self.missing = len(inputs) - len(available)
         if cache is not None:
             cache.save(db)
-        self.locs = [loc for loc, key in keys if key in available]
+        self._bind(keys, available)
+
+    @classmethod
+    def restore(cls, db, keys, ai):
+        """Bind saved vectors to the same passage coordinates in the same order."""
+        obj = cls.__new__(cls)
+        obj.ai = ai
+        available = {
+            key: np.frombuffer(raw, dtype="<f4")
+            for key, raw in db.execute("SELECT fingerprint, vector FROM vectors")
+        }
+        obj._bind(keys, available)
+        return obj
+
+    def _bind(self, keys, available):
+        self.locs = [tuple(loc) for loc, key in keys if key in available]
         self.matrix = (
             np.stack([available[key] for _, key in keys if key in available]) if self.locs else None
         )
@@ -882,7 +897,7 @@ def _joint_selection(db, ai, items, prepared):
     return parts
 
 
-def investigate_all(folder, tasks, ai, vectors, ranker, ranges):
+def investigate_all(folder, tasks, ai, vectors, ranker, ranges, *, control=None):
     """Keep readers busy behind a slow item, without publishing items out of order."""
 
     def worker(group):
@@ -910,17 +925,22 @@ def investigate_all(folder, tasks, ai, vectors, ranker, ranges):
     ready, pending, index = {}, set(), 0
     with ThreadPoolExecutor(max_workers=workers) as pool:
         while True:
+            if control:
+                control()
             while index in ready:
                 yield ready.pop(index)
                 index += 1
             if len(ready) < workers * 3:
-                pending.update(
-                    pool.submit(worker, g) for g in islice(groups, workers - len(pending))
-                )
+                for group in islice(groups, workers - len(pending)):
+                    if control:
+                        control()
+                    pending.add(pool.submit(worker, group))
             if not pending:
                 if ready:
                     raise RuntimeError("Missing review result")
                 return
-            finished, pending = wait(pending, return_when=FIRST_COMPLETED)
+            finished, pending = wait(
+                pending, timeout=1 if control else None, return_when=FIRST_COMPLETED
+            )
             for future in finished:
                 ready.update(future.result())

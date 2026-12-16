@@ -16,6 +16,29 @@
 .preparation small { margin-left:auto; font-variant-numeric:tabular-nums }
 .preparation progress { width:100%; margin-bottom:15px; height:6px }
 .preparation .muted { font-size:13px }
+.prep-state { margin:18px 0 5px }
+.run-actions { display:flex; align-items:center; gap:6px; flex:none }
+.run-actions button { background:white; color:var(--brand); border:1px solid #b4d4c8; min-height:30px; padding:0 10px; font-size:12px; gap:5px }
+.run-actions button:enabled:hover { border-color:#579c8e }
+.run-actions .run-cancel { background:transparent; border-color:transparent; color:#704239 }
+.run-actions .run-cancel:enabled:hover { background:#fff5f0; border-color:#dbc7c1 }
+.run-actions .run-resume { background:var(--brand); border-color:var(--brand); color:white }
+.run-actions .run-resume:enabled:hover { background:#005147 }
+.preparation .run-actions { margin-top:20px }
+.preparation .run-actions button { min-height:38px; padding-inline:15px; font-size:13px }
+.run-dialog { width:min(92%,430px); overflow-wrap:anywhere; color:#162d34 }
+.run-dialog .row { margin-top:22px; flex-wrap:wrap; justify-content:flex-end }
+.run-dialog .destructive { background:#a13e27 }
+.run-dialog .destructive:enabled:hover { background:#7b2a19 }
+.run-error { position:fixed; z-index:10; bottom:22px; left:50%; transform:translateX(-50%); width:min(94%,490px);
+  border:1px solid #eac8b9; border-radius:10px; background:#fff4eb; color:#82331c; display:flex; align-items:center;
+  padding:14px 18px; gap:16px; line-height:1.55; box-shadow:0 5px 20px #142d3317 }
+.run-error button { margin-left:auto; text-decoration:underline }
+@media (max-width:420px) {
+  .run-dialog .row { flex-direction:column; align-items:stretch }
+  .run-actions button { padding-inline:8px }
+  .run-actions svg { display:none }
+}
 @media (prefers-reduced-motion:no-preference) {
   .prep-symbol .lucide-loader-circle { animation:prep-spin 1.2s linear infinite }
 }

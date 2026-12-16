@@ -26,7 +26,6 @@ from .project_store import (
     changes,
     connect,
     inventory,
-    progress,
     read_page,
     status,
     update,
@@ -117,6 +116,86 @@ def initial_state(key, name):
     )
 
 
+def stop_changes(state):
+    """Finalize a requested stop only when no worker can still publish results."""
+    if state["status"] == "cancelling":
+        return dict(
+            status="cancelled",
+            stage="Cancelled",
+            detail="Analysis cancelled. Completed items are still available.",
+            canResume=False,
+            resumeNote=None,
+        )
+    if state["status"] != "pausing":
+        return {}
+    prepared = state.get("checkpoint", False)
+    resumable = prepared or not (state["forms"] or state["guides"])
+    note = None
+    if not resumable:
+        note = "This analysis has no saved checkpoint. Start a new project to run it again."
+    elif not prepared:
+        note = "Resuming will restart document preparation using the uploaded files."
+    return dict(
+        status="paused",
+        stage="Paused",
+        detail="Analysis paused. Completed items are still available.",
+        canResume=resumable,
+        resumeNote=note,
+    )
+
+
+def control_changes(state, action):
+    """Shared transitions for local and hosted projects, applied inside a transaction."""
+    current = state["status"]
+    if action == "resume":
+        if current in {"queued", "processing"}:
+            return {}
+        if current == "paused" and state.get("canResume"):
+            return dict(
+                status="queued",
+                stage="Queued",
+                detail="Waiting to resume analysis.",
+                canResume=False,
+                resumeNote=None,
+            )
+    elif action == "pause":
+        if current in {"paused", "pausing"}:
+            return {}
+        if current == "queued":
+            return stop_changes(dict(state, status="pausing"))
+        if current == "processing":
+            return dict(status="pausing", stage="Pausing", detail="Finishing work in progress.")
+    elif action == "cancel":
+        if current in {"cancelled", "cancelling"}:
+            return {}
+        if current in {"queued", "paused"}:
+            return stop_changes(dict(state, status="cancelling"))
+        if current in {"processing", "pausing"}:
+            return dict(status="cancelling", stage="Cancelling", detail="Stopping analysis.")
+    raise HTTPException(409, "This action is unavailable for the current analysis state.")
+
+
+def local_control(db, interrupted):
+    if status(db)["status"] in {"pausing", "cancelling"}:
+        raise interrupted()
+
+
+def stopped(db, *, interrupted=()):
+    # A cancel may supersede a pause while the worker finishes its current unit.
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        state = status(db)
+        if changeset := stop_changes(state):
+            update(db, **changeset)
+        elif state["status"] in interrupted:
+            update(
+                db,
+                status="failed",
+                stage="Processing interrupted",
+                error="Processing stopped before all items were ready. Completed items are available.",
+            )
+
+
 def validate_upload(role, name, request):
     if (
         role not in {"form", "guide", "policy", "apl"}
@@ -174,13 +253,7 @@ def run_worker(folder, source_root):
     except (OSError, subprocess.TimeoutExpired):
         pass
     with connect(folder) as db:
-        if status(db)["status"] not in {"complete", "failed"}:
-            progress(
-                db,
-                status="failed",
-                stage="Processing interrupted",
-                error="Processing stopped before all items were ready. Completed items are available.",
-            )
+        stopped(db, interrupted={"queued", "processing"})
 
 
 def router(root: Path, source_root: Path, *, launch=None):
@@ -215,16 +288,11 @@ def router(root: Path, source_root: Path, *, launch=None):
     for p in projects():
         if p["status"] == "queued":
             submit(directory(p["id"]))
-        elif p["status"] == "processing":
+        elif p["status"] in {"processing", "pausing", "cancelling"}:
             folder = directory(p["id"])
             with worker_lock(folder) as acquired, connect(folder) as db:
-                if acquired and status(db)["status"] == "processing":
-                    progress(
-                        db,
-                        status="failed",
-                        stage="Processing interrupted",
-                        error="Processing was interrupted. Existing items are available. Start a new project to retry.",
-                    )
+                if acquired:
+                    stopped(db, interrupted={"processing"})
 
     @api.get("")
     def listing():
@@ -272,7 +340,7 @@ def router(root: Path, source_root: Path, *, launch=None):
                     yield "data: " + encode(value) + "\n\n"
                 if cursor < state["forms"] + state["guides"]:
                     continue
-                if state["status"] in {"failed", "complete"}:
+                if state["status"] in {"failed", "complete", "paused", "cancelled"}:
                     return
                 idle += 1
                 if idle % 125 == 0:
@@ -383,6 +451,31 @@ def router(root: Path, source_root: Path, *, launch=None):
             )
         submit(folder)
         return state
+
+    def control(key, action):
+        folder = directory(key)
+        with connect(folder) as db:
+            db.execute("BEGIN IMMEDIATE")
+            state = status(db)
+            patch = control_changes(state, action)
+            if not patch:
+                return state
+            state = update(db, **patch)
+        if action == "resume":
+            submit(folder)
+        return state
+
+    @api.post("/{key}/pause")
+    def pause(key: str):
+        return control(key, "pause")
+
+    @api.post("/{key}/resume")
+    def resume(key: str):
+        return control(key, "resume")
+
+    @api.post("/{key}/cancel")
+    def cancel(key: str):
+        return control(key, "cancel")
 
     @api.get("/{key}/documents/{doc}/pages/{n}")
     def page(key: str, doc: str, n: int):

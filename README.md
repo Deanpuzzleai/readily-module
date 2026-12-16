@@ -17,7 +17,13 @@ Choose individual PDFs or a folder of searchable policies, including subfolders.
 
 In the Medi-Cal review, open **Files** to see the 373 policies, questionnaire, APL and ECM guide. The list includes upload times, sizes, page counts and original filenames. All 373 policies were parsed. The automated search covers 251 policies and labels 122 with explicit out-of-scope program markings. For a document with a sensitive link, the reader shows redacted text.
 
+The linked review is a partial run with 22 form questions and 22 guide obligations available. Its cancelled status reflects an intentional stop.
+
 Open **Form review** to compare a question with the cited wording. Switch to **Obligations** to review individual duties. Use **Inspect source coverage** to check for omissions. Only selected citations enter the draft.
+
+### Control an analysis
+
+Use **Pause** to stop scheduling work. Requests already sent can finish and incur charges. **Resume** keeps the project budget and continues after the last published item using the saved extraction and index. If you pause during preparation, that stage starts again using the uploaded files. **Cancel** ends the analysis permanently. Completed results and drafts remain available for review and partial export. In a shared workspace, these actions affect everyone.
 
 ## Architecture
 

@@ -21,7 +21,7 @@ from fastapi import HTTPException
 
 from .curation import curate, reference_ranges
 from .project_store import connect, file_record, inventory, read_page, status
-from .projects import MAX_FILES, MAX_PROJECT, initial_state
+from .projects import MAX_FILES, MAX_PROJECT, control_changes, initial_state, stop_changes
 from .sources import digest, encode
 
 # Minimum useful headroom for a bounded selection request. The meter also
@@ -205,6 +205,58 @@ class Workspace:
 
         return transact(self.db, move)
 
+    def control(self, key, action):
+        """Only a successful paused → queued transaction may submit a new job."""
+        ref = self.ref(key)
+
+        def change(tx):
+            doc = require(ref.get(transaction=tx))
+            state = doc["state"]
+            changes = control_changes(state, action)
+            if not changes:
+                return state, False
+            resume = changes["status"] == "queued"
+            if resume and state.get("assisted"):
+                total = int(float(os.getenv("READILY_AI_TOTAL", "0")) * 1e6)
+                maximum = int(float(os.getenv("READILY_AI_LIMIT", "0")) * 1e6)
+                meter = os.getenv("READILY_METER", "inference")
+                account = self.db.collection("meter").document(meter)
+                used = (account.get(transaction=tx).to_dict() or {}).get("used", 0)
+                minimum = OPENAI_MIN_USD if state.get("openai") else 0.01
+                if (
+                    doc.get("hold")
+                    or doc.get("meter", meter) != meter
+                    or min(total - used, maximum - doc.get("charged", 0)) < minimum * 1e6
+                ):
+                    raise HTTPException(409, "Insufficient remaining AI budget to resume.")
+            state.update(changes, touched=timestamp())
+            tx.update(ref, {"state": state})
+            return state, resume
+
+        return transact(self.db, change)
+
+    def finish_stop(self, key, usage=None, *, launch_failed=False):
+        ref = self.ref(key)
+
+        def settle(tx):
+            doc = require(ref.get(transaction=tx))
+            state = doc["state"]
+            if launch_failed:
+                if state["status"] != "queued":
+                    return state
+                state["status"] = "pausing"
+            state["checkpoint"] = bool(doc.get("index") and state.get("checkpoint"))
+            if changes := stop_changes(state):
+                state.update(changes, touched=timestamp())
+                if usage:
+                    state["ai"] = usage
+                if launch_failed:
+                    state["detail"] = "Could not resume. Try again."
+                tx.update(ref, {"state": state})
+            return state
+
+        return transact(self.db, settle)
+
     def ai_remaining(self):
         """Advisory USD balance after existing holds. Only allowance() can reserve it."""
         try:
@@ -240,9 +292,11 @@ class Workspace:
         def reserve(tx):
             account = doc.get(transaction=tx).to_dict() or {}
             used = account.get("used", 0)
-            if require(ref.get(transaction=tx)).get("hold"):
+            project = require(ref.get(transaction=tx))
+            if project.get("hold") or project.get("meter", meter) != meter:
                 return 0
-            amount = max(0, min(maximum, limit - used))
+            # A pause releases unused funds. Resuming never resets the project cap.
+            amount = max(0, min(maximum - project.get("charged", 0), limit - used))
             if amount:
                 tx.update(
                     ref,
@@ -285,7 +339,9 @@ class Workspace:
             used = require(doc.get(transaction=tx))["used"]
             if type(used) is not int or type(hold) is not int or not 0 < hold <= used:
                 raise ValueError("Inconsistent reservation meter")
-            changes = dict(hold=0, charged=charged, settledAt=timestamp())
+            changes = dict(
+                hold=0, charged=project.get("charged", 0) + charged, settledAt=timestamp()
+            )
             if completed is not None:
                 if (
                     project.get("execution") != execution
@@ -567,15 +623,72 @@ class Workspace:
 class Publisher:
     """A single job owns the project until success or failure. Each result commits with its cursor."""
 
-    def __init__(self, workspace, key, folder):
+    def __init__(self, workspace, key, folder, previous=None):
         self.workspace = workspace
         self.key, self.folder = key, folder
         self.ref = workspace.ref(key)
         self.last_stage, self.last_time = None, 0
+        self.previous = previous or {}
+        self.control_lock = Lock()
+        self.last_check = 0
+        self.stopping = False
+
+    def check(self):
+        """At most one control read per second across all model and indexing threads."""
+        from .project_worker import InterruptedReview
+
+        with self.control_lock:
+            if not self.stopping and monotonic() - self.last_check >= 1:
+                self.stopping = require(self.ref.get())["state"]["status"] != "processing"
+                self.last_check = monotonic()
+            if self.stopping:
+                raise InterruptedReview()
+
+    def usage(self, current):
+        if not self.previous or not current:
+            return current or self.previous
+        result = dict(current)
+        for name, value in self.previous.items():
+            if isinstance(value, dict):
+                totals = dict(value)
+                for k, n in current.get(name, {}).items():
+                    totals[k] = totals.get(k, 0) + n
+                result[name] = totals
+        for name in ("estimatedUSD", "vectorCacheHits"):
+            result[name] = self.previous.get(name, 0) + current.get(name, 0)
+        result["limitUSD"] = self.previous["limitUSD"]
+        result["capped"] = self.previous.get("capped", False) or current.get("capped", False)
+        return result
+
+    def publish(self, state, *, documents=(), index=None):
+        """An item and its cursor are atomic. Never overwrite a concurrent stop request."""
+        from .project_worker import InterruptedReview
+
+        state = dict(state, touched=timestamp())
+        if usage := self.usage(state.get("ai")):
+            state["ai"] = usage
+
+        def write(tx):
+            live = require(self.ref.get(transaction=tx))["state"]
+            if live["status"] != "processing":
+                # The immutable snapshot may have finished uploading during a pause.
+                # Keep it for resume, without reopening the queue.
+                if index and live["status"] in ("pausing", "cancelling"):
+                    preserved = {k: live[k] for k in ("status", "stage", "detail")}
+                    tx.update(self.ref, {"state": dict(state, **preserved), "index": index})
+                return False
+            for ref, data in documents:
+                tx.create(ref, data)
+            tx.update(self.ref, {"state": state, **({"index": index} if index else {})})
+            return True
+
+        if not transact(self.workspace.db, write):
+            raise InterruptedReview()
+        return state
 
     def progress(self, state):
         if self.last_stage != state["stage"] or monotonic() - self.last_time > 2:
-            self.ref.update({"state": dict(state, touched=timestamp())})
+            self.publish(state)
             self.last_stage, self.last_time = state["stage"], monotonic()
 
     def index_ready(self, db):
@@ -594,26 +707,25 @@ class Publisher:
         bucket.blob(self.key + "/index.sqlite").upload_from_filename(
             str(path), if_generation_match=0
         )
-        self.ref.update({"state": dict(status(db), touched=timestamp()), "index": digest(path)})
+        self.publish(status(db), index=digest(path))
 
     def item_ready(self, state, kind, item):
-        batch = self.workspace.db.batch()
+        documents = []
         seq = state["forms"] + state["guides"]
         doc = self.ref.collection("items").document(f"{seq:08}")
         if trace := item.get("analysis", {}).get("trace"):
             data = zlib.compress(encode(trace).encode())
             if not state.get("shared") and len(data) <= 900_000:
                 trace_id = f"{kind.removesuffix('s')}-{item['number']}"
-                batch.create(self.ref.collection("traces").document(trace_id), {"data": data})
+                documents.append((self.ref.collection("traces").document(trace_id), {"data": data}))
             item = dict(item, analysis={k: v for k, v in item["analysis"].items() if k != "trace"})
         data = zlib.compress(encode(item).encode())
         record = {"kind": kind}
         if len(data) > 900_000:
-            blob = self.workspace.bucket.blob(f"{self.key}/items/{seq}")
+            blob = self.workspace.bucket.blob(f"{self.key}/items/{seq}-{uuid4().hex}")
             blob.upload_from_string(data, if_generation_match=0)
             record["object"] = blob.name
         else:
             record["data"] = data
-        batch.create(doc, record)
-        batch.update(self.ref, {"state": dict(state, touched=timestamp())})
-        batch.commit()
+        documents.append((doc, record))
+        self.publish(state, documents=documents)

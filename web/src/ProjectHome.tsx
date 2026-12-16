@@ -3,7 +3,7 @@ import {
   ArrowRight, BookOpen, Check, ChevronDown, ChevronRight, ClipboardList,
   FileText, FolderOpen, FolderUp, Cloud, HardDrive, LoaderCircle, LogOut, Mail, Plus, Users, X,
 } from 'lucide-react'
-import { aiAllowance, canUseOpenAI, OPENAI_MIN_USD, type Listing, type Role } from './projects'
+import { aiAllowance, canUseOpenAI, isRunning, OPENAI_MIN_USD, statusLabels, type Listing, type Role } from './projects'
 import { Brand } from './Brand'
 import { collectFiles, droppedFiles, emptyFiles, fileSummary, regulatory, sizeLabel, uploadProject, type DuplicatePrompt } from './intake'
 import './projects.css'
@@ -111,14 +111,12 @@ function ProjectLinks({projects, shared, busy}:Listing & {busy:boolean}) {
     </div>
     <div className="ph-projects">
       {available.slice(0,expanded ? available.length : 3).map(p=>{
-        const active = p.status==='processing' || p.status==='queued'
         const n = p.forms+p.guides
         return <a key={p.id} className="panel" title={p.name} href={'#project/'+p.id}>
           <span className={'ph-dot '+p.status}/>
           <span><b>{p.name}</b>
-            <small>{p.status==='failed' ? 'Needs attention' : p.status==='queued' ? 'Queued' :
-              (active ? 'Processing' : 'Complete') + ' · ' + n + (n===1?' item ready':' items ready')}</small>
-            {active && p.total>0 && <progress aria-label={p.stage} value={p.done} max={p.total}/>}
+            <small>{statusLabels[p.status]} · {n} {n===1?'item':'items'} ready</small>
+            {isRunning(p.status) && p.total>0 && <progress aria-label={p.stage} value={p.done} max={p.total}/>}
           </span>
           <ChevronRight size={16}/>
         </a>

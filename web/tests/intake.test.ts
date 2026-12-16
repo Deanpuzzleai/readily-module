@@ -2,7 +2,43 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {collectFiles, droppedFiles, emptyFiles, fileSummary, uploadProject, type DuplicatePrompt} from '../src/intake.ts'
 import {onSessionChange, resumeSession, sessionPaused} from '../src/session.ts'
-import {addObligation, aiAllowance, canUseOpenAI, projectMode, usageBreakdown} from '../src/projects.ts'
+import {addObligation, aiAllowance, canUseOpenAI, changeRun, isRunning, projectMode, runActions,
+  statusLabels, usageBreakdown, type Project} from '../src/projects.ts'
+
+test('a paused run can resume only when permitted and cancelled runs are final',()=>{
+  assert.deepEqual(runActions({status:'queued'}),['pause','cancel'])
+  assert.deepEqual(runActions({status:'processing'}),['pause','cancel'])
+  assert.deepEqual(runActions({status:'pausing'}),['cancel'])
+  assert.deepEqual(runActions({status:'paused',canResume:true}),['resume','cancel'])
+  assert.deepEqual(runActions({status:'paused',canResume:false}),['cancel'])
+  for (const status of ['complete','failed','cancelled','cancelling','uploading'] as const)
+    assert.deepEqual(runActions({status}),[])
+  assert.equal(statusLabels.cancelled,'Cancelled')
+  assert.ok(isRunning('cancelling') && isRunning('pausing'))
+  assert.ok(!isRunning('paused') && !isRunning('cancelled'))
+})
+
+test('analysis actions are scoped POSTs. Lost responses never automatically restart a job',async t=>{
+  const project={id:'my project',status:'processing'} as Project
+  const paused={...project,status:'paused'} as Project
+  const replies=[
+    Response.json(paused),Response.json({...project,id:'different'}),
+    Response.json({detail:'Project already stopped.'},{status:409}),
+    Response.json({detail:'private server error'},{status:500}),
+  ]
+  const sent:string[]=[]
+  t.mock.method(globalThis,'fetch',async (url:string,init:RequestInit)=>{
+    assert.equal(init.method,'POST')
+    sent.push(url)
+    return replies.shift()
+  })
+  await assert.rejects(changeRun({...paused,canResume:false},'resume'),/no longer available/)
+  assert.deepEqual(await changeRun(project,'pause'),paused)
+  await assert.rejects(changeRun(paused,'resume'),/Could not confirm/)
+  await assert.rejects(changeRun(project,'cancel'),/already stopped/)
+  await assert.rejects(changeRun(paused,'resume'),/Could not confirm/)
+  assert.deepEqual(sent,['pause','resume','cancel','resume'].map(action=>'/api/projects/my%20project/'+action))
+})
 
 test('cost details support missing usage data and distinguish tiny amounts from free reuse',()=>{
   const ai={estimatedUSD:0.12,capped:false}

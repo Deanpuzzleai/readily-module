@@ -88,6 +88,10 @@ def inventory(db):
 
 
 def update(db, **changes):
+    # A command and a worker heartbeat can arrive together. Claim the writer
+    # before reading so a stale progress record cannot undo a pause or cancel.
+    if not db.in_transaction:
+        db.execute("BEGIN IMMEDIATE")
     current = {**status(db), **changes}
     db.execute("UPDATE state SET payload=?", (encode(current),))
     return current

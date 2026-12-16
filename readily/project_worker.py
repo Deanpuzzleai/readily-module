@@ -1,5 +1,6 @@
 """Process immutable uploads in a separate job, with opt-in assisted review."""
 
+import json
 import re
 import sys
 from datetime import datetime
@@ -31,9 +32,15 @@ class InputError(Exception):
     pass
 
 
-def read_files(folder, db, files, publish=None):
+class InterruptedReview(Exception):
+    """Cooperative pause or cancellation, distinct from a processing failure."""
+
+
+def read_files(folder, db, files, publish=None, *, control=None):
     documents = {}
     for i, row in enumerate(files, 1):
+        if control:
+            control()
         doc, role, name = row["id"], row["role"], row["name"]
         progress(
             db,
@@ -107,11 +114,13 @@ def edition_date(text):
     return None
 
 
-def build_index(db, docs, program, warnings, publish=None, inputs=None):
+def build_index(db, docs, program, warnings, publish=None, inputs=None, *, control=None):
     keys = []
     excluded = 0
     blank = 0
     for i, (doc, (meta, pages)) in enumerate(docs.items(), 1):
+        if control:
+            control()
         progress(
             db,
             stage="Building index",
@@ -179,7 +188,7 @@ def anchor(docs, doc, loc):
     )
 
 
-def prepare(db, docs, warnings, publish=None, ai=None):
+def prepare(db, docs, warnings, publish=None, ai=None, *, control=None, vector_keys=None):
     forms, guides, referenced = [], [], set()
     extraction_notices = 0
     ledger = []
@@ -195,6 +204,8 @@ def prepare(db, docs, warnings, publish=None, ai=None):
         if meta["role"] == role
     ]
     for i, doc in enumerate(sources):
+        if control:
+            control()
         meta, pages = docs[doc]
         progress(
             db,
@@ -217,6 +228,8 @@ def prepare(db, docs, warnings, publish=None, ai=None):
             from .assisted_text import enhance
 
             def report(done, total):
+                if control:
+                    control()
                 progress(
                     db,
                     stage="Extracting items",
@@ -345,7 +358,19 @@ def prepare(db, docs, warnings, publish=None, ai=None):
         guideReviews=[],
         guide=guide,
     )
+    # Store the exact extraction, including regulatory context and check IDs.
+    # Regenerating it could change obligation numbering under an existing draft.
     with db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("CREATE TABLE review_plan(forms TEXT, guides TEXT, vector_keys TEXT)")
+        db.execute(
+            "INSERT INTO review_plan VALUES(?,?,?)",
+            (
+                encode(forms),
+                encode(guides),
+                encode(vector_keys) if vector_keys is not None else None,
+            ),
+        )
         db.execute("UPDATE state SET overview=?", (encode(base),))
         update(
             db,
@@ -359,6 +384,7 @@ def prepare(db, docs, warnings, publish=None, ai=None):
             blocks=len(ledger),
             previewVersion=2,
             extractionNotices=extraction_notices,
+            checkpoint=True,
         )
     return forms, guides
 
@@ -388,34 +414,29 @@ def verify(db, item):
             )
 
 
-def process(folder, root, db, *, publish=None, ai=None):
+def _build(folder, db, warnings, publish, ai, control):
+    # Before the extraction checkpoint there are no published results to resume.
+    # Rebuild partial scratch tables from the immutable uploads.
     with db:
-        db.execute("BEGIN IMMEDIATE")
-        if status(db)["status"] != "queued":
-            return
-        update(
-            db,
-            status="processing",
-            stage="Reading PDFs",
-            detail="Preparing the uploaded PDFs.",
-        )
+        db.execute("DELETE FROM terms")
+        db.execute("DELETE FROM pages")
+        db.execute("UPDATE files SET meta=NULL")
+        db.execute("DROP TABLE IF EXISTS vectors")
     files = db.execute("SELECT * FROM files ORDER BY role,name,id").fetchall()
-    warnings = list(status(db).get("warnings", []))
-    docs = read_files(folder, db, files, publish)
+    docs = read_files(folder, db, files, publish, control=control)
     program = audience(docs)
     inputs = {} if ai else None
-    keys = build_index(db, docs, program, warnings, publish, inputs)
+    keys = build_index(db, docs, program, warnings, publish, inputs, control=control)
+    vectors = None
     if ai is not None:
-        from .assisted import Vectors, investigate_all
-        from .request_cache import CachedReview
+        from .assisted import Vectors
         from .reuse import PolicyVectors
 
-        cache = None
-        if publish is not None:
-            ai = CachedReview(ai)
-            cache = PolicyVectors(publish.workspace.bucket, files, keys)
+        cache = PolicyVectors(publish.workspace.bucket, files, keys) if publish else None
 
         def notify(done, total):
+            if control:
+                control()
             progress(
                 db,
                 stage="Building index",
@@ -443,16 +464,88 @@ def process(folder, root, db, *, publish=None, ai=None):
                 chunkCount=len(keys),
             )
         del inputs
-    forms, guides = prepare(db, docs, warnings, publish, ai)
-    ranges = reference_ranges(
-        (doc, n, text)
-        for doc, (meta, pages) in docs.items()
-        if meta["role"] == "policy" and meta["eligible"]
-        for n, text in enumerate(pages, 1)
+    forms, guides = prepare(
+        db, docs, warnings, publish, ai, control=control, vector_keys=keys if ai else None
     )
-    del docs
     if publish:
         publish.index_ready(db)
+    return forms, guides, vectors
+
+
+def _restore(db, state, ai):
+    plan = db.execute("SELECT forms, guides, vector_keys FROM review_plan").fetchone()
+    forms, guides = json.loads(plan["forms"]), json.loads(plan["guides"])
+    if any(
+        len(items) != state[total] or not 0 <= state[kind] <= len(items)
+        for items, kind, total in ((forms, "forms", "formTotal"), (guides, "guides", "guideTotal"))
+    ):
+        raise InputError("The saved review does not match the project.")
+    vectors = None
+    if ai is not None and plan["vector_keys"] is not None:
+        from .assisted import Vectors
+
+        vectors = Vectors.restore(db, json.loads(plan["vector_keys"]), ai)
+    return forms, guides, vectors
+
+
+def _complete(db, control, warnings, **extra):
+    # A pause that wins the last write race must remain visible to the controller.
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        if control:
+            control()
+        update(
+            db,
+            status="complete",
+            stage="Complete",
+            detail="All available items are ready.",
+            warnings=warnings,
+            **extra,
+        )
+
+
+def process(folder, root, db, *, publish=None, ai=None, control=None):
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        state = status(db)
+        if state["status"] != "queued":
+            return
+        done = state["forms"] + state["guides"]
+        resume = state.get("checkpoint")
+        if done and not resume:
+            raise InputError(
+                "This review has no saved extraction. Existing results were preserved."
+            )
+        update(
+            db,
+            status="processing",
+            stage="Finding evidence" if resume else "Reading PDFs",
+            detail="Continuing from saved items." if resume else "Preparing the uploaded PDFs.",
+            done=done,
+            total=state["formTotal"] + state["guideTotal"] if resume else 0,
+        )
+    if control:
+        control()
+    warnings = list(state.get("warnings", []))
+    if ai is not None:
+        from .request_cache import CachedReview
+
+        if publish:
+            ai = CachedReview(ai)
+    if resume:
+        forms, guides, vectors = _restore(db, state, ai)
+        if vectors is None:
+            ai = None
+    else:
+        forms, guides, vectors = _build(folder, db, warnings, publish, ai, control)
+    if control:
+        control()
+    ranges = reference_ranges(
+        db.execute(
+            "SELECT doc,page,text FROM pages JOIN files ON pages.doc=files.id "
+            "WHERE role='policy' ORDER BY doc,page"
+        )
+    )
     ranker = None
     model_dir = root / "models" / "minilm"
     if model_dir.is_dir() and (forms or guides):
@@ -466,19 +559,28 @@ def process(folder, root, db, *, publish=None, ai=None):
         (kind, item)
         for pair in zip_longest(forms, guides)
         for kind, item in zip(("forms", "guides"), pair)
-        if item is not None
+        if item is not None and item["number"] > state[kind]
     )
+    incomplete = state.get("incompleteItems", 0)
+    unavailable = state.get("unavailableItems", 0)
     if ai is not None:
-        incomplete = unavailable = 0
-        for kind, result in investigate_all(folder, tasks, ai, vectors, ranker, ranges):
+        from .assisted import investigate_all
+
+        for kind, result in investigate_all(
+            folder, tasks, ai, vectors, ranker, ranges, control=control
+        ):
+            if control:
+                control()
             result.pop("regulatoryContext", None)
             verify(db, result)
             result = curate(result, ranges)
             incomplete += result["analysis"]["status"] != "complete"
             unavailable += result["analysis"]["status"] == "unavailable"
-            progress(
+            update(
                 db,
                 ai=ai.budget.stats(),
+                incompleteItems=incomplete,
+                unavailableItems=unavailable,
                 detail="Checking sources and looking for competing policy language",
             )
             append(db, kind, result)
@@ -493,44 +595,63 @@ def process(folder, root, db, *, publish=None, ai=None):
             warnings.append(
                 "Some AI requests exceeded the remaining allowance. Check incomplete items."
             )
-        progress(
+        _complete(
             db,
-            status="complete",
+            control,
+            warnings,
             mode="Policy search"
             if unavailable == len(forms) + len(guides)
             else "AI-assisted review",
-            stage="Complete",
-            detail="All available items are ready.",
-            warnings=warnings,
             incompleteItems=incomplete,
             ai=ai.stats() if isinstance(ai, CachedReview) else ai.budget.stats(),
         )
         return
+    wording_only = resume and state.get("mode") == "AI-assisted review"
+    if wording_only and done < len(forms) + len(guides):
+        warnings.append("AI was unavailable on resume. Some results use wording matches only.")
+        warnings = list(dict.fromkeys(warnings))
     search = Search(db, reranker=ranker)
     for kind, item in tasks:
+        if control:
+            control()
+        item.pop("regulatoryContext", None)
         label = "question" if kind == "forms" else "obligation"
         progress(db, detail=f"Checking policy excerpts for {label} {item['number']}.")
         result = search.review(item)
+        if wording_only:
+            result["analysis"] = dict(
+                status="unavailable",
+                conflicts=[],
+                followUp=False,
+                note="AI was unavailable on resume. Check these wording matches manually.",
+            )
         verify(db, result)
         result = curate(result, ranges)
+        if control:
+            control()
+        if wording_only:
+            incomplete += 1
+            unavailable += 1
+            update(db, incompleteItems=incomplete, unavailableItems=unavailable, warnings=warnings)
         append(db, kind, result)
         if publish:
             publish.item_ready(status(db), kind, result)
-    progress(
-        db,
-        status="complete",
-        stage="Complete",
-        detail="All available items are ready.",
-        warnings=warnings,
+    _complete(
+        db, control, warnings, mode="Policy search" if wording_only and not done else state["mode"]
     )
 
 
 def run(folder, root):
+    from .projects import local_control, stopped
+
     with worker_lock(folder) as acquired, connect(folder) as db:
         if not acquired:
             return
         try:
-            process(folder, root, db)
+            process(folder, root, db, control=lambda: local_control(db, InterruptedReview))
+        except InterruptedReview:
+            db.rollback()
+            stopped(db)
         except InputError as exc:
             progress(db, status="failed", stage="Review stopped", error=str(exc))
         except Exception:
