@@ -1,0 +1,40 @@
+# Local source documents and notes
+/ENG */
+/*Checklist.md
+*.pdf
+*.docx
+*.bundle
+*.zip
+
+# Local secrets and credentials
+.env
+.env.*
+!.env.example
+.secrets/
+*.pem
+*.key
+*service-account*.json
+*credentials*.json
+.gcloud/
+
+# Local indexes, source extracts, model traces and generated exports
+/data/
+/artifacts/
+/indexes/
+/exports/
+/traces/
+/tmp/
+*.sqlite*
+*.db
+*.log
+
+# Tooling and build output
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.cache/
+node_modules/
+dist/
+.DS_Store
+Thumbs.db

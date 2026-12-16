@@ -1,0 +1,22 @@
+.preparation .nav { justify-content: space-between }
+.prep-login { width:min(92%,400px); padding:24px }
+.prep-login p { margin:12px 0 20px; line-height:1.6; color:#435864 }
+.prep-login .row { flex-wrap:wrap }
+.preparation .panel { width:min(92%,540px);margin:clamp(30px,9vh,100px) auto;padding:clamp(24px,5vw,44px) }
+.preparation h1 { margin:18px 0 10px; font-size:24px; letter-spacing:-.7px; overflow-wrap:anywhere }
+.preparation p { line-height:1.65; color:#526371; overflow-wrap:anywhere }
+.preparation .primary { margin-top:20px }
+.preparation ol { padding:0;list-style:none;display:grid;gap:18px;margin:30px 0 22px }
+.preparation li { display:flex;align-items:center;gap:14px; color:#637381 }
+.preparation li span,.prep-symbol { display:grid;place-items:center;width:28px; height:28px; border-radius:50%; background:#eff3f4; font-size:12px }
+.preparation li.current { font-weight:650; color:var(--brand) }
+.preparation .current span { color:white; background:var(--brand) }
+.preparation .finished span,.prep-symbol { color:var(--brand);background:var(--tint) }
+.prep-symbol { width:50px; height:50px; border-radius:14px }
+.preparation small { margin-left:auto; font-variant-numeric:tabular-nums }
+.preparation progress { width:100%; margin-bottom:15px; height:6px }
+.preparation .muted { font-size:13px }
+@media (prefers-reduced-motion:no-preference) {
+  .prep-symbol .lucide-loader-circle { animation:prep-spin 1.2s linear infinite }
+}
+@keyframes prep-spin { to { transform:rotate(360deg) } }

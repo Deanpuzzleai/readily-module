@@ -1,0 +1,424 @@
+"""Single-user project API. A worker process reads PDFs outside the request loop."""
+
+import asyncio
+import json
+import mimetypes
+import re
+import sqlite3
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from hashlib import sha256
+from html import escape
+from pathlib import Path
+from uuid import uuid4
+
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response
+from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
+
+from .privacy import has_credentials
+from .project_store import (
+    SCHEMA,
+    changes,
+    connect,
+    progress,
+    read_page,
+    status,
+    update,
+    worker_lock,
+)
+from .sources import encode
+
+MAX_FILE = 50 * 1024**2
+MAX_PROJECT = 2 * 1024**3
+MAX_FILES = 1000
+
+
+def check_origin(request: Request):
+    origin = request.headers.get("origin")
+    if request.headers.get("sec-fetch-site") == "cross-site" or (
+        origin and origin != str(request.base_url).rstrip("/")
+    ):
+        raise HTTPException(403, "Open this project in Readily.")
+
+
+async def json_body(request, limit=4096):
+    if request.headers.get("content-type", "").split(";")[0].strip() != "application/json":
+        raise HTTPException(415, "Expected JSON.")
+    raw = bytearray()
+    async for piece in request.stream():
+        if len(raw) + len(piece) > limit:
+            raise HTTPException(413, "Request too large.")
+        raw.extend(piece)
+    try:
+        obj = json.loads(raw)
+        if isinstance(obj, dict):
+            return obj
+    except (ValueError, RecursionError):
+        pass
+    raise HTTPException(400, "Expected a JSON object.")
+
+
+async def related_request(request):
+    obj = await json_body(request, 32768)
+    q, ids = obj.get("q"), obj.get("exclude")
+    if (
+        not isinstance(q, str)
+        or not q.strip()
+        or len(q) > 4000
+        or re.search(r"[\ud800-\udfff]", q)
+        or has_credentials(q)
+        or not isinstance(ids, list)
+        or len(ids) > 50
+        or not all(
+            isinstance(i, str) and re.fullmatch(r"[a-f0-9]{16}\.\d{1,10}\.\d{1,10}\.\d{1,10}", i)
+            for i in ids
+        )
+    ):
+        raise HTTPException(400, "Invalid related page request.")
+    return q, ids
+
+
+async def body_text(request, field, low, high):
+    try:
+        value = (await json_body(request)).get(field)
+        if (
+            isinstance(value, str)
+            and low <= len(value.strip()) <= high
+            and not has_credentials(value)
+            and not re.search(r"[\x00-\x1f\ud800-\udfff]", value)
+        ):
+            return value.strip()
+    except (ValueError, RecursionError):
+        pass
+    raise HTTPException(400, f"Enter a valid {field} of {low}–{high} characters.")
+
+
+def initial_state(key, name):
+    return dict(
+        id=key,
+        name=name,
+        status="uploading",
+        stage="Uploading PDFs",
+        detail="Waiting for PDFs.",
+        done=0,
+        total=0,
+        forms=0,
+        guides=0,
+        documents=0,
+        created=datetime.now(timezone.utc).isoformat(),
+        warnings=[],
+        mode="Local search",
+    )
+
+
+def validate_upload(role, name, request):
+    if (
+        role not in {"form", "guide", "policy", "apl"}
+        or not name.lower().endswith(".pdf")
+        or len(name) > 255
+        or re.search(r"[\\/:\x00-\x1f]", name)
+        or has_credentials(name)
+        or request.headers.get("content-type", "").split(";")[0] != "application/pdf"
+    ):
+        raise HTTPException(400, "Choose a PDF and a valid document type.")
+
+
+def pdf_response(db, doc, read_bytes):
+    row = db.execute("SELECT sha,meta FROM files WHERE id=?", (doc,)).fetchone()
+    if not row or not row["meta"] or not json.loads(row["meta"])["eligible"]:
+        raise HTTPException(404, "PDF unavailable.")
+    if json.loads(row["meta"])["restricted"]:
+        sections = "".join(
+            f'<section id="page={n}"><h2>Page {n}</h2><pre>{escape(text)}</pre></section>'
+            for n, text in db.execute(
+                "SELECT page,text FROM pages WHERE doc=? ORDER BY page", (doc,)
+            )
+        )
+        return HTMLResponse(
+            "<p>Redacted source text. Original PDF withheld due to a sensitive link.</p>" + sections
+        )
+    raw = read_bytes()
+    if sha256(raw).hexdigest() != row["sha"]:
+        raise HTTPException(409, "The PDF changed after processing.")
+    return Response(
+        raw,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'inline; filename="{doc}.pdf"'},
+    )
+
+
+def run_worker(folder, source_root):
+    try:
+        args = [
+            sys.executable,
+            *(["-s"] if sys.flags.no_user_site else []),
+            "-m",
+            "readily.project_worker",
+            str(folder),
+            str(source_root),
+        ]
+        result = subprocess.run(args, stdin=subprocess.DEVNULL, timeout=4 * 60 * 60)
+        if result.returncode == 0:
+            return
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    with connect(folder) as db:
+        if status(db)["status"] not in {"complete", "failed"}:
+            progress(
+                db,
+                status="failed",
+                stage="Processing interrupted",
+                error="Processing stopped before all items were ready. Completed items are available.",
+            )
+
+
+def router(root: Path, source_root: Path, *, launch=None):
+    root = root.resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    api = APIRouter(prefix="/api/projects", dependencies=[Depends(check_origin)])
+    queue = ThreadPoolExecutor(max_workers=1, thread_name_prefix="project")
+
+    def directory(key):
+        if re.fullmatch("[a-f0-9]{32}", key):
+            path = root / key
+            if path.resolve().parent == root and (path / "project.sqlite").is_file():
+                return path
+        raise HTTPException(404, "Project unavailable.")
+
+    def submit(folder):
+        if launch is not None:
+            launch(folder)
+        else:
+            queue.submit(run_worker, folder, source_root.resolve())
+
+    def projects():
+        for entry in root.glob("*/project.sqlite"):
+            if (
+                re.fullmatch("[a-f0-9]{32}", entry.parent.name)
+                and entry.parent.resolve().parent == root
+            ):
+                with connect(entry.parent) as db:
+                    yield status(db)
+
+    # A queued job is claimed by exactly one worker using BEGIN IMMEDIATE.
+    for p in projects():
+        if p["status"] == "queued":
+            submit(directory(p["id"]))
+        elif p["status"] == "processing":
+            folder = directory(p["id"])
+            with worker_lock(folder) as acquired, connect(folder) as db:
+                if acquired and status(db)["status"] == "processing":
+                    progress(
+                        db,
+                        status="failed",
+                        stage="Processing interrupted",
+                        error="Processing was interrupted. Existing items are available. Start a new project to retry.",
+                    )
+
+    @api.get("")
+    def listing():
+        active = [p for p in projects() if p["status"] != "uploading"]
+        return {
+            "projects": sorted(active, key=lambda p: p["created"], reverse=True),
+        }
+
+    @api.post("", status_code=201)
+    async def create(request: Request):
+        name = await body_text(request, "name", 1, 100)
+        key = uuid4().hex
+        folder = root / key
+        folder.mkdir()
+        state = initial_state(key, name)
+        with connect(folder, create=True) as db:
+            db.executescript(SCHEMA)
+            db.execute("INSERT INTO state(payload) VALUES(?)", (encode(state),))
+        return state
+
+    @api.get("/{key}")
+    def get(key: str, after: int = 0):
+        if not 0 <= after <= 2**31 - 1:
+            raise HTTPException(400, "Invalid cursor.")
+        with connect(directory(key)) as db:
+            return changes(db, after)
+
+    @api.get("/{key}/events")
+    def events(key: str, after: int = 0):
+        folder = directory(key)
+        if not 0 <= after <= 2**31 - 1:
+            raise HTTPException(400, "Invalid cursor.")
+
+        def next_update(cursor):
+            with connect(folder) as db:
+                return changes(db, cursor, single=True)
+
+        async def stream():
+            cursor, last, idle = after, None, 0
+            while True:
+                value = await run_in_threadpool(next_update, cursor)
+                state = value["project"]
+                if cursor != value["cursor"] or last != state:
+                    cursor, last, idle = value["cursor"], state, 0
+                    yield "data: " + encode(value) + "\n\n"
+                if cursor < state["forms"] + state["guides"]:
+                    continue
+                if state["status"] in {"failed", "complete"}:
+                    return
+                idle += 1
+                if idle % 125 == 0:
+                    yield ": alive\n\n"
+                await asyncio.sleep(0.08)
+
+        return StreamingResponse(
+            stream(),
+            media_type="text/event-stream",
+            headers={"X-Accel-Buffering": "no"},
+        )
+
+    @api.put("/{key}/files", status_code=201)
+    async def upload(key: str, role: str, name: str, request: Request):
+        folder = directory(key)
+        validate_upload(role, name, request)
+        with connect(folder) as db:
+            if status(db)["status"] != "uploading":
+                raise HTTPException(409, "The project is already submitted.")
+        temp = folder / (uuid4().hex + ".part")
+        digest = sha256()
+        size = 0
+        try:
+            with temp.open("xb") as f:
+                async for piece in request.stream():
+                    size += len(piece)
+                    if size > MAX_FILE:
+                        raise HTTPException(413, "Each PDF must be at most 50 MiB.")
+                    digest.update(piece)
+                    f.write(piece)
+            with temp.open("rb") as f:
+                if b"%PDF-" not in f.read(1024):
+                    raise HTTPException(400, "The file does not contain a PDF header.")
+            checksum = digest.hexdigest()
+            doc = checksum[:16] if role == "policy" else role + "_" + checksum[:16]
+            with connect(folder) as db:
+                db.execute("BEGIN IMMEDIATE")
+                if status(db)["status"] != "uploading":
+                    raise HTTPException(409, "The project is already submitted.")
+                count, used = db.execute(
+                    "SELECT COUNT(*),COALESCE(SUM(size),0) FROM files"
+                ).fetchone()
+                if count >= MAX_FILES or used + size > MAX_PROJECT:
+                    raise HTTPException(413, "Use up to 1,000 PDFs and 2 GiB per project.")
+                try:
+                    db.execute(
+                        "INSERT INTO files(id,role,name,sha,size) VALUES(?,?,?,?,?)",
+                        (doc, role, name, checksum, size),
+                    )
+                except sqlite3.IntegrityError:
+                    raise HTTPException(
+                        409, "An identical PDF already exists in this section."
+                    ) from None
+                temp.replace(folder / (doc + ".pdf"))
+                update(db, documents=count + 1)
+            return {"id": doc}
+        finally:
+            temp.unlink(missing_ok=True)
+
+    @api.delete("/{key}", status_code=204)
+    def discard(key: str):
+        folder = directory(key)
+        with connect(folder) as db:
+            db.execute("BEGIN IMMEDIATE")
+            if status(db)["status"] != "uploading":
+                raise HTTPException(409, "Only an unsubmitted upload can be discarded.")
+            update(db, status="discarded")
+        for path in folder.iterdir():
+            if re.fullmatch(
+                r"(?:(?:form_|guide_|apl_)?[a-f0-9]{16}\.pdf|project\.sqlite(?:-wal|-shm)?)",
+                path.name,
+            ):
+                path.unlink(missing_ok=True)
+        if not any(folder.iterdir()):
+            folder.rmdir()
+
+    @api.post("/{key}/start", status_code=202)
+    def start(key: str):
+        folder = directory(key)
+        with connect(folder) as db:
+            db.execute("BEGIN IMMEDIATE")
+            state = status(db)
+            if state["status"] != "uploading":
+                return state
+            roles = {r[0] for r in db.execute("SELECT DISTINCT role FROM files")}
+            if "policy" not in roles or not roles - {"policy"}:
+                raise HTTPException(400, "Add policy PDFs and a review form, guide or APL.")
+            state = update(
+                db,
+                status="queued",
+                stage="Queued",
+                detail="Waiting for the document processor.",
+            )
+        submit(folder)
+        return state
+
+    @api.get("/{key}/documents/{doc}/pages/{n}")
+    def page(key: str, doc: str, n: int):
+        with connect(directory(key)) as db:
+            data = read_page(db, doc, n) if 1 <= n < 2**31 else None
+            if not data:
+                raise HTTPException(404, "Page unavailable.")
+            return {**data, "snapshot": key}
+
+    @api.get("/{key}/documents/{doc}/pdf")
+    def pdf(key: str, doc: str):
+        folder = directory(key)
+        with connect(folder) as db:
+            return pdf_response(db, doc, lambda: (folder / (doc + ".pdf")).read_bytes())
+
+    @api.post("/{key}/search")
+    async def search(key: str, request: Request):
+        from .project_index import manual
+
+        q = await body_text(request, "q", 2, 300)
+        return {"hits": await run_in_threadpool(manual, directory(key), q)}
+
+    @api.post("/{key}/related")
+    async def alternatives(key: str, request: Request):
+        from .project_index import related
+
+        args = await related_request(request)
+        return {"hits": await run_in_threadpool(related, directory(key), *args)}
+
+    return api
+
+
+def workspace(api: APIRouter, dist: Path | str) -> FastAPI:
+    """Serve project routes and the same-origin web application."""
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    app.include_router(api)
+
+    @app.get("/healthz")
+    async def health():
+        return {"status": "ok"}
+
+    @app.middleware("http")
+    async def headers(request: Request, call_next):
+        response = await call_next(request)
+        response.headers.update(
+            {
+                "Cache-Control": "private, no-store",
+                "Referrer-Policy": "no-referrer",
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": (
+                    "default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'"
+                ),
+            }
+        )
+        return response
+
+    # The browser uses hash routes. Register the built UI after the project API.
+    mimetypes.add_type("text/javascript", ".js")
+    mimetypes.add_type("font/woff2", ".woff2")
+    app.mount("/", StaticFiles(directory=dist, html=True))
+    return app

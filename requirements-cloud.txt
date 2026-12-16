@@ -1,0 +1,4 @@
+-r requirements-rank.txt
+-r requirements-agents.txt
+google-cloud-firestore==2.21.0
+google-cloud-storage==3.4.1

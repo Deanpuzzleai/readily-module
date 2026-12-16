@@ -1,0 +1,557 @@
+"""Private workspace. Firestore owns mutable records, Storage holds immutable binary data."""
+
+import json
+import math
+import os
+import re
+import sqlite3
+import zlib
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from functools import lru_cache
+from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Lock
+from time import monotonic
+from uuid import uuid4
+
+from fastapi import HTTPException
+
+from .curation import curate, reference_ranges
+from .project_store import connect, read_page, status
+from .projects import MAX_FILES, MAX_PROJECT, initial_state
+from .sources import digest, encode
+
+# Minimum useful headroom for a bounded selection request. The meter also
+# reserves the actual input and output ceiling before each generation.
+OPENAI_MIN_USD = 0.17
+
+
+def clients():
+    from google.cloud import firestore, storage
+
+    project = os.environ["GOOGLE_CLOUD_PROJECT"]
+    return Workspace(
+        firestore.Client(project=project, database=os.environ["READILY_DATABASE"]),
+        storage.Client(project=project).bucket(os.environ["READILY_BUCKET"]),
+    )
+
+
+def transact(db, function):
+    from google.cloud import firestore
+
+    return firestore.transactional(function)(db.transaction())
+
+
+def require(snap):
+    if not snap.exists:
+        raise HTTPException(404, "Project unavailable.")
+    return snap.to_dict()
+
+
+def guard(state, expected):
+    if state["status"] != expected:
+        raise HTTPException(409, "Project status changed. Reopen the project.")
+
+
+def timestamp():
+    return datetime.now(timezone.utc).isoformat()
+
+
+class Workspace:
+    def __init__(self, db, bucket):
+        self.db, self.bucket = db, bucket
+        self.projects = db.collection("projects")
+        self.cache_lock = Lock()
+        self.cache = {}
+
+    def ref(self, key):
+        if not re.fullmatch(r"[a-f0-9]{32}", key):
+            raise HTTPException(404, "Project unavailable.")
+        return self.projects.document(key)
+
+    def list_projects(self):
+        active = [d.to_dict()["state"] for d in self.projects.stream()]
+        return sorted(
+            (p for p in active if p["status"] not in ("uploading", "discarded")),
+            key=lambda p: p["created"],
+            reverse=True,
+        )
+
+    def create(self, name, assisted=False, openai=False):
+        key = uuid4().hex
+        state = dict(
+            initial_state(key, name),
+            cloud=True,
+            mode="Policy search",
+            shared=os.environ.get("READILY_ACCESS") == "shared",
+            assisted=assisted,
+            openai=openai,
+        )
+        self.ref(key).create(dict(state=state, roles=[], size=0))
+        return state
+
+    def add_file(self, key, role, name, raw):
+        ref = self.ref(key)
+        checksum = sha256(raw).hexdigest()
+        doc = checksum[:16] if role == "policy" else role + "_" + checksum[:16]
+        file = ref.collection("files").document(doc)
+        guard(require(ref.get())["state"], "uploading")
+        # A unique object prevents a losing concurrent upload from deleting the winner.
+        blob = self.bucket.blob(f"{key}/pdf/{uuid4().hex}")
+        blob.upload_from_string(raw, content_type="application/pdf", if_generation_match=0)
+
+        def register(tx):
+            project = require(ref.get(transaction=tx))
+            state = project["state"]
+            guard(state, "uploading")
+            size = project["size"] + len(raw)
+            if state["documents"] >= MAX_FILES or size > MAX_PROJECT:
+                raise HTTPException(413, "Use up to 1,000 PDFs and 2 GiB per project.")
+            if file.get(transaction=tx).exists:
+                raise HTTPException(409, "An identical PDF already exists in this section.")
+            tx.create(
+                file,
+                dict(role=role, name=name, sha=checksum, size=len(raw), blob=blob.name),
+            )
+            tx.update(
+                ref,
+                {
+                    "state.documents": state["documents"] + 1,
+                    "roles": sorted(set(project["roles"]) | {role}),
+                    "size": size,
+                },
+            )
+
+        try:
+            transact(self.db, register)
+        except HTTPException:
+            blob.delete(if_generation_match=blob.generation)
+            raise
+        return {"id": doc}
+
+    def discard(self, key):
+        ref = self.ref(key)
+
+        def cancel(tx):
+            guard(require(ref.get(transaction=tx))["state"], "uploading")
+            tx.update(ref, {"state.status": "discarded"})
+
+        transact(self.db, cancel)
+        for obj in self.bucket.list_blobs(prefix=key + "/"):
+            obj.delete(if_generation_match=obj.generation)
+        for f in ref.collection("files").stream():
+            f.reference.delete()
+        ref.delete()
+
+    def transition(self, key, expected, target, stage, detail):
+        ref = self.ref(key)
+
+        def move(tx):
+            project = require(ref.get(transaction=tx))
+            state = project["state"]
+            if state["status"] != expected:
+                return state, False
+            if expected == "uploading":
+                roles = set(project["roles"])
+                if "policy" not in roles or not roles - {"policy"}:
+                    raise HTTPException(400, "Add policies and a form, guide or All Plan Letter.")
+            state.update(status=target, stage=stage, detail=detail, touched=timestamp())
+            tx.update(ref, {"state": state})
+            return state, True
+
+        return transact(self.db, move)
+
+    def ai_remaining(self):
+        """Advisory USD balance after existing holds. Only allowance() can reserve it."""
+        try:
+            limit = int(float(os.environ["READILY_AI_TOTAL"]) * 1e6)
+            doc = self.db.collection("meter").document("inference")
+            snap = doc.get(retry=None, timeout=2)
+            used = snap.to_dict()["used"] if snap.exists else 0
+            if type(used) is not int or used < 0:
+                return None
+            return max(0, limit - used) / 1e6
+        except Exception:
+            # Missing configuration or a failed meter read must not block opening projects.
+            return None
+
+    def allowance(self, key, spent=None, *, reservation=None):
+        """Atomically reserve across jobs. A crashed worker conservatively retains its hold."""
+        if spent is not None:
+            if spent < 0:
+                raise ValueError("Invalid AI spend")
+            self._settle_hold(key, reservation, math.ceil(spent))
+            return 0
+        doc = self.db.collection("meter").document("inference")
+        ref = self.ref(key)
+        limit = int(float(os.getenv("READILY_AI_TOTAL", "0")) * 1e6)
+        maximum = int(float(os.getenv("READILY_AI_LIMIT", "0")) * 1e6)
+        execution = os.getenv("CLOUD_RUN_EXECUTION", "")
+        if not re.fullmatch(r"[a-z][a-z0-9-]{0,61}[a-z0-9]", execution):
+            execution = None
+
+        def reserve(tx):
+            account = doc.get(transaction=tx).to_dict() or {}
+            used = account.get("used", 0)
+            if require(ref.get(transaction=tx)).get("hold"):
+                return 0
+            amount = max(0, min(maximum, limit - used))
+            if amount:
+                tx.update(
+                    ref,
+                    dict(
+                        hold=amount,
+                        reservation=reservation,
+                        execution=execution,
+                        heldAt=timestamp(),
+                    ),
+                )
+                tx.set(doc, {"used": used + amount})
+            return amount / 1e6
+
+        return transact(self.db, reserve)
+
+    def reconcile_hold(self, key, reservation, execution, *, completed_at, confirmed_micros):
+        """Operator-only settlement after checking the exact terminal Cloud Run execution."""
+        if (
+            not reservation
+            or not execution
+            or type(confirmed_micros) is not int
+            or confirmed_micros < 0
+        ):
+            raise ValueError("Reservation, execution and confirmed total spend are required")
+        completed = datetime.fromisoformat(completed_at)
+        if not completed.tzinfo or completed > datetime.now(timezone.utc):
+            raise ValueError("Invalid execution completion time")
+        return self._settle_hold(key, reservation, confirmed_micros, execution, completed)
+
+    def _settle_hold(self, key, reservation, charged, execution=None, completed=None):
+        doc = self.db.collection("meter").document("inference")
+        ref = self.ref(key)
+
+        def settle(tx):
+            project = require(ref.get(transaction=tx))
+            hold = project.get("hold", 0)
+            if not hold or "reservation" not in project or project["reservation"] != reservation:
+                return False
+            used = require(doc.get(transaction=tx))["used"]
+            if type(used) is not int or type(hold) is not int or not 0 < hold <= used:
+                raise ValueError("Inconsistent reservation meter")
+            changes = dict(hold=0, charged=charged, settledAt=timestamp())
+            if completed is not None:
+                if (
+                    project.get("execution") != execution
+                    or completed < datetime.fromisoformat(project["heldAt"])
+                    or charged > hold
+                ):
+                    raise ValueError("Execution or spend does not match this reservation")
+                changes.update(reconciled=True, executionCompletedAt=completed.isoformat())
+                if project["state"]["status"] == "processing":
+                    changes["state.status"] = "failed"
+                    changes["state.stage"] = "Review stopped"
+                    changes["state.error"] = (
+                        "The worker stopped. Your completed items are available."
+                    )
+            tx.update(ref, changes)
+            tx.set(doc, {"used": used - hold + charged})
+            return True
+
+        return transact(self.db, settle)
+
+    def drafts(self, key):
+        ref = self.ref(key)
+        state = require(ref.get())["state"]
+        # A reviewer can append an obligation without saving a decision on it.
+        # Draft keys alone cannot establish that another tab has the whole queue.
+        return {
+            "counts": {name: state[name] for name in ("forms", "guides")},
+            "drafts": {s.id: s.to_dict() for s in ref.collection("drafts").stream()},
+        }
+
+    def _item(self, record):
+        data = record.get("data") or self.bucket.blob(record["object"]).download_as_bytes()
+        return json.loads(zlib.decompress(data))
+
+    @lru_cache(maxsize=256)
+    def _suggestions(self, key, seq):
+        # Published items are immutable. Cache only their identifiers, scoped to this project.
+        record = require(self.ref(key).collection("items").document(f"{seq:08}").get())
+        item = self._item(record)
+        return record["kind"], item["number"], frozenset(e["id"] for e in item["evidence"])
+
+    def _validate_choices(self, key, state, kind, number, choices):
+        suggested = {choice for choice in choices if isinstance(choice, str)}
+        manual = [choice for choice in choices if not isinstance(choice, str)]
+        if suggested:
+            # The publisher interleaves form 1, guide 1, form 2, guide 2, then the longer tail.
+            original = state["guides"] - state.get("manualGuides", 0)
+            if kind == "form":
+                before = min(number - 1, original)
+            else:
+                before = state["forms"] if number > original else min(number, state["forms"])
+            group, row, allowed = self._suggestions(key, number + before)
+            if group != kind + "s" or row != number or not suggested <= allowed:
+                raise HTTPException(400, "Selection is not evidence for this review item.")
+        if manual:
+            with self.index(key) as folder, connect(folder) as db:
+                for lead in manual:
+                    if (
+                        not isinstance(lead.get("document"), str)
+                        or any(
+                            type(lead.get(k)) is not int
+                            for k in ("page", "start", "end", "total_pages")
+                        )
+                        or not 1 <= lead["page"] < 2**31
+                    ):
+                        raise HTTPException(400, "Invalid manual citation.")
+                    page = read_page(db, lead["document"], lead["page"])
+                    if (
+                        not page
+                        or page["role"] != "policy"
+                        or not 0 <= lead["start"] < lead["end"] <= len(page["text"])
+                        or any(
+                            k not in lead or page[k] != lead[k]
+                            for k in ("code", "title", "revised", "total_pages")
+                        )
+                    ):
+                        raise HTTPException(400, "Manual citation does not match a policy page.")
+
+    def save(self, key, name, revision, raw):
+        ref = self.ref(key)
+        match = re.fullmatch(r"(form|guide|block)-([1-9][0-9]{0,6})", name)
+        if not match:
+            raise HTTPException(404, "Review item unavailable.")
+        dst = ref.collection("drafts").document(name)
+        state = require(ref.get())["state"]
+        kind, number = match[1], int(match[2])
+        if number > state.get(kind + "s", 0):
+            raise HTTPException(404, "Review item unavailable.")
+        if kind != "block":
+            self._validate_choices(key, state, kind, number, json.loads(raw)["selected"])
+
+        def write(tx):
+            old = dst.get(transaction=tx).to_dict() or {}
+            if revision != old.get("revision", 0):
+                raise HTTPException(409, "This draft has changed in another session.")
+            value = {"revision": revision + 1, "raw": raw}
+            tx.set(dst, value)
+            return value
+
+        return transact(self.db, write)
+
+    @lru_cache(maxsize=2)
+    def prior_ranges(self, key):
+        # Only older, immutable projects need their preview upgraded during reads.
+        with self.index(key) as folder, connect(folder) as db:
+            return reference_ranges(db.execute("SELECT doc,page,text FROM pages ORDER BY doc,page"))
+
+    def trace(self, key, kind, number):
+        if kind not in ("form", "guide") or number < 1 or number > 10_000_000:
+            raise HTTPException(404, "Trace unavailable.")
+        record = self.ref(key).collection("traces").document(f"{kind}-{number}").get()
+        return json.loads(zlib.decompress(require(record)["data"]))
+
+    def promote(self, key, block, text):
+        """Append a reviewer-created duty without changing a published row or source snapshot."""
+        from .project_index import Search
+        from .project_worker import verify
+
+        ref = self.ref(key)
+        project = require(ref.get())
+        guard(project["state"], "complete")
+        if block >= project["state"].get("blocks", 0):
+            raise HTTPException(404, "Source block unavailable.")
+        ledger = json.loads(self.bucket.blob(key + "/overview.json").download_as_bytes())["guide"][
+            "ledger"
+        ]
+        entry = ledger[block]
+        if entry["numbers"]:
+            raise HTTPException(409, "This source already has a linked obligation.")
+        doc, n = entry["document"], entry["source_page"]
+        # Resolve repeated phrases in their original reading order. The browser
+        # supplies an analyst interpretation, never a quote or a page location.
+        with self.index(key) as folder, connect(folder) as db:
+            page = read_page(db, doc, n)
+            if not page or page["role"] not in ("apl", "guide"):
+                raise HTTPException(409, "Regulatory page unavailable.")
+            end = 0
+            for part in ledger[: block + 1]:
+                if (part["document"], part["source_page"]) != (doc, n):
+                    continue
+                start = page["text"].find(part["text"], end)
+                if start < 0:
+                    raise HTTPException(409, "The source block could not be verified.")
+                end = start + len(part["text"])
+            source = dict(
+                id=f"{doc}.{n}.{start}.{end}",
+                start=start,
+                end=end,
+                role="source",
+                checks=[],
+                quote=page["text"][start:end],
+                **{
+                    k: page[k]
+                    for k in ("document", "code", "title", "page", "total_pages", "revised")
+                },
+            )
+            row = Search(db).review(
+                dict(
+                    question=text,
+                    checks=[dict(id=f"manual-{block}", text=text)],
+                    source=[source],
+                    sourceDate=None,
+                    section="Added by reviewer",
+                    addedByReviewer=True,
+                    warnings=[
+                        "Added by a reviewer. Wording search only. Check the source and exceptions."
+                    ],
+                )
+            )
+            verify(db, row)
+            row = curate(row, self.prior_ranges(key))
+        link = ref.collection("additions").document(str(block))
+        fingerprint = sha256(text.encode()).hexdigest()
+
+        def write(tx):
+            state = require(ref.get(transaction=tx))["state"]
+            guard(state, "complete")
+            saved = link.get(transaction=tx).to_dict()
+            if saved:
+                if saved["fingerprint"] != fingerprint:
+                    raise HTTPException(
+                        409, "This source was already added. Reload to see the saved obligation."
+                    )
+                return {"number": saved["number"]}
+            number = state["guides"] + 1
+            seq = state["forms"] + number
+            data = zlib.compress(encode(dict(row, number=number)).encode())
+            if len(data) > 900_000:
+                raise HTTPException(413, "This source block is too large to add.")
+            tx.create(link, dict(number=number, fingerprint=fingerprint))
+            tx.create(ref.collection("items").document(f"{seq:08}"), dict(kind="guides", data=data))
+            state.update(
+                guides=number,
+                guideTotal=number,
+                total=seq,
+                done=seq,
+                manualGuides=state.get("manualGuides", 0) + 1,
+                touched=timestamp(),
+            )
+            tx.update(ref, {"state": state})
+            return {"number": number}
+
+        return transact(self.db, write)
+
+    def changes(self, key, after, limit=50):
+        ref = self.ref(key)
+        project = require(ref.get())
+        state = project["state"]
+        end = min(after + limit, state["forms"] + state["guides"])
+        if after > end or after < 0:
+            raise HTTPException(400, "Invalid cursor.")
+        result = dict(project=state, cursor=end, forms=[], guideReviews=[])
+        if end > after:
+            items = ref.collection("items")
+            refs = [items.document(f"{i:08}") for i in range(after + 1, end + 1)]
+            rows = sorted(self.db.get_all(refs), key=lambda s: s.id)
+            if len(rows) != len(refs):
+                raise RuntimeError("Incomplete evidence batch")
+            for snap in rows:
+                record = require(snap)
+                group = "forms" if record["kind"] == "forms" else "guideReviews"
+                item = self._item(record)
+                if state.get("previewVersion", 1) < 2:
+                    item = curate(item, self.prior_ranges(key))
+                result[group].append(item)
+        if not after and (end or state["status"] == "complete"):
+            obj = self.bucket.blob(key + "/overview.json")
+            result["base"] = json.loads(obj.download_as_bytes())
+            if state.get("manualGuides"):
+                ledger = result["base"]["guide"]["ledger"]
+                for saved in ref.collection("additions").stream():
+                    number = saved.to_dict()["number"]
+                    if number <= state["guides"]:
+                        ledger[int(saved.id)].update(numbers=[number], disposition="mapped")
+        return result
+
+    @contextmanager
+    def index(self, key):
+        # A bounded, disposable cache. Only completed, checksum-verified snapshots are opened.
+        project = require(self.ref(key).get())
+        if "index" not in project:
+            raise HTTPException(409, "The policy index is still being prepared.")
+        with self.cache_lock:
+            entry = self.cache.get(key)
+            if not entry:
+                entry = TemporaryDirectory(prefix="review-")
+                path = Path(entry.name) / "project.sqlite"
+                self.bucket.blob(key + "/index.sqlite").download_to_filename(str(path))
+                if digest(path) != project["index"]:
+                    entry.cleanup()
+                    raise HTTPException(409, "The project index failed its integrity check.")
+                self.cache[key] = entry
+            if len(self.cache) > 2:
+                del self.cache[next(iter(self.cache))]
+        # Holding entry keeps this directory alive across concurrent evictions.
+        yield Path(entry.name)
+
+    def pdf(self, key, doc):
+        file = require(self.ref(key).collection("files").document(doc).get())
+        return self.bucket.blob(file["blob"]).download_as_bytes()
+
+
+class Publisher:
+    """A single job owns the project until success or failure. Each result commits with its cursor."""
+
+    def __init__(self, workspace, key, folder):
+        self.workspace = workspace
+        self.key, self.folder = key, folder
+        self.ref = workspace.ref(key)
+        self.last_stage, self.last_time = None, 0
+
+    def progress(self, state):
+        if self.last_stage != state["stage"] or monotonic() - self.last_time > 2:
+            self.ref.update({"state": dict(state, touched=timestamp())})
+            self.last_stage, self.last_time = state["stage"], monotonic()
+
+    def index_ready(self, db):
+        path = self.folder / "index.sqlite"
+        index = sqlite3.connect(path)
+        try:
+            db.backup(index)
+            index.execute("PRAGMA journal_mode=DELETE")
+        finally:
+            index.close()
+        base = db.execute("SELECT overview FROM state").fetchone()[0]
+        bucket = self.workspace.bucket
+        bucket.blob(self.key + "/overview.json").upload_from_string(
+            base, content_type="application/json", if_generation_match=0
+        )
+        bucket.blob(self.key + "/index.sqlite").upload_from_filename(
+            str(path), if_generation_match=0
+        )
+        self.ref.update({"state": dict(status(db), touched=timestamp()), "index": digest(path)})
+
+    def item_ready(self, state, kind, item):
+        batch = self.workspace.db.batch()
+        seq = state["forms"] + state["guides"]
+        doc = self.ref.collection("items").document(f"{seq:08}")
+        if trace := item.get("analysis", {}).get("trace"):
+            data = zlib.compress(encode(trace).encode())
+            if not state.get("shared") and len(data) <= 900_000:
+                trace_id = f"{kind.removesuffix('s')}-{item['number']}"
+                batch.create(self.ref.collection("traces").document(trace_id), {"data": data})
+            item = dict(item, analysis={k: v for k, v in item["analysis"].items() if k != "trace"})
+        data = zlib.compress(encode(item).encode())
+        record = {"kind": kind}
+        if len(data) > 900_000:
+            blob = self.workspace.bucket.blob(f"{self.key}/items/{seq}")
+            blob.upload_from_string(data, if_generation_match=0)
+            record["object"] = blob.name
+        else:
+            record["data"] = data
+        batch.create(doc, record)
+        batch.update(self.ref, {"state": dict(state, touched=timestamp())})
+        batch.commit()
